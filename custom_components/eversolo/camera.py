@@ -20,15 +20,25 @@ disconnect" trivial — :class:`~.cast_session.CastSession` already guarantees t
 from __future__ import annotations
 
 import asyncio
+import time
 
 import av
+import voluptuous as vol
 from aiohttp import web
 
 from homeassistant.components.camera import Camera
 from homeassistant.const import CONTENT_TYPE_MULTIPART
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import entity_platform
 
 from .api import EversoloApiClient, EversoloApiClientError
-from .cast_session import CastSession, CastSessionError, PacketFlag, PacketType
+from .cast_session import (
+    CastCoordinateError,
+    CastSession,
+    CastSessionError,
+    PacketFlag,
+    PacketType,
+)
 from .const import LOGGER
 from .coordinator import EversoloConfigEntry, EversoloDataUpdateCoordinator
 from .entity import EversoloEntity
@@ -56,6 +66,17 @@ _RECONNECT_BACKOFF_SECONDS = (1, 2, 4, 8, 16, 30)
 # ever arrive to trigger the reconnect path above.
 _READ_STALL_TIMEOUT_SECONDS = 15.0
 
+# Cap live dashboard MJPEG encoding while still decoding every H.264 packet so
+# inter-frame references stay intact. Cuts CPU and bandwidth on ~40 fps panels
+# without sacrificing responsiveness.
+_LIVE_VIEW_MAX_FPS = 15.0
+_LIVE_VIEW_MIN_FRAME_INTERVAL = 1.0 / _LIVE_VIEW_MAX_FPS
+
+# Entity service for explicit front-panel touch input (#40).
+SERVICE_TAP_PANEL = "tap_panel"
+ATTR_X = "x"
+ATTR_Y = "y"
+
 
 async def async_setup_entry(
     hass, entry: EversoloConfigEntry, async_add_devices
@@ -69,6 +90,16 @@ async def async_setup_entry(
     """
     coordinator = entry.runtime_data
     async_add_devices([EversoloPanelCamera(coordinator)])
+
+    platform = entity_platform.async_get_current_platform()
+    platform.async_register_entity_service(
+        SERVICE_TAP_PANEL,
+        {
+            vol.Required(ATTR_X): vol.All(vol.Coerce(int), vol.Range(min=0)),
+            vol.Required(ATTR_Y): vol.All(vol.Coerce(int), vol.Range(min=0)),
+        },
+        "async_tap_panel",
+    )
 
 
 class _FrameCollector:
@@ -86,17 +117,34 @@ class _FrameCollector:
     every frame would be pure waste.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, min_encode_interval: float = 0.0) -> None:
         """Create a fresh H.264 decoder; the JPEG encoder is created lazily on the first frame."""
         self._codec = av.CodecContext.create("h264", "r")
         self._encoder: av.CodecContext | None = None
+        self._min_encode_interval = min_encode_interval
+        self._last_encoded_at = 0.0
 
     def feed(self, payload: bytes) -> bytes | None:
-        """Feed one packet's H.264 bytes; return a JPEG the moment a frame decodes."""
+        """Feed one packet's H.264 bytes; return a JPEG when a frame decodes and is due.
+
+        Every packet is always parsed and decoded so H.264 inter-frame reference
+        state stays intact even when JPEG encoding is throttled.
+        """
+        latest_frame: av.VideoFrame | None = None
         for packet in self._codec.parse(payload):
             for frame in self._codec.decode(packet):
-                return self._encode_jpeg(frame)
-        return None
+                latest_frame = frame
+        if latest_frame is None:
+            return None
+        if self._min_encode_interval > 0.0:
+            now = time.monotonic()
+            if (
+                self._last_encoded_at > 0.0
+                and (now - self._last_encoded_at) < self._min_encode_interval
+            ):
+                return None
+            self._last_encoded_at = now
+        return self._encode_jpeg(latest_frame)
 
     def _encode_jpeg(self, frame: av.VideoFrame) -> bytes:
         """Encode one decoded video frame as a JPEG, using this collector's one persistent encoder.
@@ -138,7 +186,7 @@ async def _async_capture_snapshot(client: EversoloApiClient) -> bytes | None:
                     break
                 if packet.type != PacketType.VIDEO:
                     continue
-                if jpeg := collector.feed(packet.data):
+                if jpeg := await asyncio.to_thread(collector.feed, packet.data):
                     return jpeg
     except (
         CastSessionError,
@@ -161,7 +209,11 @@ async def _async_write_mjpeg_frame(response: web.StreamResponse, jpeg: bytes) ->
 
 
 async def _async_stream_live_view(
-    client: EversoloApiClient, request: web.Request, response: web.StreamResponse
+    client: EversoloApiClient,
+    request: web.Request,
+    response: web.StreamResponse,
+    *,
+    min_frame_interval: float = 0.0,
 ) -> None:
     """Feed cast-session video to ``response`` as MJPEG for as long as the request stays open.
 
@@ -189,7 +241,7 @@ async def _async_stream_live_view(
         try:
             async with CastSession(client) as session:
                 attempt = 0
-                collector = _FrameCollector()
+                collector = _FrameCollector(min_encode_interval=min_frame_interval)
                 while True:
                     try:
                         async with asyncio.timeout(_READ_STALL_TIMEOUT_SECONDS):
@@ -203,7 +255,7 @@ async def _async_stream_live_view(
                     if packet.type != PacketType.VIDEO:
                         continue
                     try:
-                        jpeg = collector.feed(packet.data)
+                        jpeg = await asyncio.to_thread(collector.feed, packet.data)
                     except av.FFmpegError as exception:
                         raise CastSessionError(
                             "cast stream decode failed"
@@ -260,5 +312,34 @@ class EversoloPanelCamera(EversoloEntity, Camera):
         response = web.StreamResponse()
         response.content_type = CONTENT_TYPE_MULTIPART.format("--frameboundary")
         await response.prepare(request)
-        await _async_stream_live_view(self.coordinator.client, request, response)
+        await _async_stream_live_view(
+            self.coordinator.client,
+            request,
+            response,
+            min_frame_interval=_LIVE_VIEW_MIN_FRAME_INTERVAL,
+        )
         return response
+
+    async def async_tap_panel(self, x: int, y: int) -> None:
+        """Inject an explicit finger tap at stream coordinates ``(x, y)`` (#40).
+
+        Opens a short-lived cast session so tapping works whether or not a live
+        stream is currently open, and always tears the session down on exit.
+        """
+        try:
+            async with (
+                asyncio.timeout(_SNAPSHOT_TIMEOUT_SECONDS),
+                CastSession(self.coordinator.client) as session,
+            ):
+                await session.async_tap(x, y)
+        except CastCoordinateError as exception:
+            raise ServiceValidationError(str(exception)) from exception
+        except (
+            CastSessionError,
+            EversoloApiClientError,
+            TimeoutError,
+            OSError,
+        ) as exception:
+            raise HomeAssistantError(
+                f"Could not tap Eversolo panel at ({x}, {y}): {exception}"
+            ) from exception

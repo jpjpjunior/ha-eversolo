@@ -796,12 +796,12 @@ def test_visualization_reports_whichever_side_is_up() -> None:
         ).mode
         is EversoloVisualizationMode.SPECTRUM
     )
-    # -1/-1 is the state the device reports after switching the last one off.
+    # -1/-1 is the Home/apps menu (#99), distinct from 0/0 now-playing (OFF).
     assert (
         EversoloVisualization.from_payload(
             {"vuDisplayMode": -1, "spDisplayMode": -1}
         ).mode
-        is EversoloVisualizationMode.OFF
+        is EversoloVisualizationMode.HOME
     )
 
 

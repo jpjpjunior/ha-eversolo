@@ -36,6 +36,9 @@ from .const import LOGGER
 # Length prefix (4 bytes) + the fixed type/flag/pts header (1+1+8) that precedes the H.264 payload.
 _LENGTH_PREFIX_BYTES = 4
 _PAYLOAD_HEADER_BYTES = 10
+# Bound on TCP connect and touch-write drains so a sleeping or unreachable device
+# fails fast instead of waiting out an OS TCP timeout.
+_CONNECT_TIMEOUT_SECONDS = 5.0
 
 
 class PacketType(IntEnum):
@@ -56,6 +59,30 @@ class PacketFlag(IntEnum):
     KEY_FRAME = 1
     CONFIG = 2
     END = 4
+
+
+class TouchAction(IntEnum):
+    """Android ``MotionEvent`` action constants accepted on the cast socket (#40)."""
+
+    DOWN = 0
+    UP = 1
+    MOVE = 2
+
+
+class CastCoordinateError(ValueError):
+    """A requested panel coordinate lies outside the stream's dimensions."""
+
+
+def encode_touch_event(
+    action: TouchAction, x: int, y: int, *, button_state: int = 0
+) -> bytes:
+    """Encode one 16-byte big-endian touch packet for the cast socket (#40).
+
+    Wire format verified from ``Scrcpy.touchEvent`` (``classes3.dex``) and
+    live-tested on ``v1.1.80``: four big-endian int32s
+    ``[action, buttonState, x, y]``.
+    """
+    return struct.pack(">iiii", int(action), button_state, x, y)
 
 
 @dataclass(frozen=True)
@@ -170,10 +197,11 @@ class CastSession:
         payload = await self._client.async_start_cast_session()
         self.handshake = CastHandshake.from_payload(payload, self._client.host)
         try:
-            self._reader, self._writer = await asyncio.open_connection(
-                self.handshake.ip, self.handshake.port
-            )
-        except OSError as exception:
+            async with asyncio.timeout(_CONNECT_TIMEOUT_SECONDS):
+                self._reader, self._writer = await asyncio.open_connection(
+                    self.handshake.ip, self.handshake.port
+                )
+        except (OSError, TimeoutError) as exception:
             await self._async_stop_device_session()
             raise CastSessionError(
                 f"could not connect to cast socket {self.handshake.ip}:{self.handshake.port}"
@@ -204,3 +232,29 @@ class CastSession:
         if self._reader is None:
             raise CastSessionError("read_packet called outside an open session")
         return await read_packet(self._reader)
+
+    async def async_tap(self, x: int, y: int) -> None:
+        """Inject a single finger tap (DOWN then UP) at stream coordinates ``(x, y)`` (#40).
+
+        Coordinates are validated against the handshake's live stream dimensions
+        (``video_width`` x ``video_height``) rather than hardcoded, so any model's
+        stream resolution is honoured automatically. Only ever called as the direct
+        result of an explicit user action — never from polling or streaming.
+        """
+        if self._writer is None or self.handshake is None:
+            raise CastSessionError("async_tap called outside an open session")
+        width = self.handshake.video_width
+        height = self.handshake.video_height
+        if not (0 <= x < width and 0 <= y < height):
+            raise CastCoordinateError(
+                f"Tap coordinates ({x}, {y}) are outside the {width}x{height} stream bounds"
+            )
+        try:
+            self._writer.write(encode_touch_event(TouchAction.DOWN, x, y))
+            self._writer.write(encode_touch_event(TouchAction.UP, x, y))
+            async with asyncio.timeout(_CONNECT_TIMEOUT_SECONDS):
+                await self._writer.drain()
+        except (OSError, TimeoutError) as exception:
+            raise CastSessionError(
+                f"could not send tap ({x}, {y}) over cast socket"
+            ) from exception

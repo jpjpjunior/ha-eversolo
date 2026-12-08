@@ -28,7 +28,7 @@ set on every restart, which is a worse bug than the one being avoided.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from datetime import timedelta
 from typing import Any
@@ -285,13 +285,13 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[EversoloData]):
             capabilities=self._capabilities,
         )
 
-    async def async_refresh_settings(self) -> None:
-        """Re-read the settings tier now and publish it.
+    async def async_refresh_settings(self, keys: Iterable[str] | None = None) -> None:
+        """Re-read the settings tier (or targeted keys) now and publish it.
 
         Entities call this after a write so the UI confirms against the device
         instead of waiting up to half a minute for the next settings cycle.
         """
-        await self._async_read_settings()
+        await self._async_read_settings(keys=keys)
         # Publishing marks the coordinator successful, so skip it while the live
         # tier is down — a settings write must not fake the device back online.
         if self.last_update_success:
@@ -450,7 +450,7 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[EversoloData]):
             self._cycles_since_screensaver_keepalive = 0
             return
 
-        if volume_changed:
+        if volume_changed and playback.is_playback_blind:
             self._cycles_since_screensaver_keepalive = 0
         elif playback.is_playing:
             self._cycles_since_screensaver_keepalive += 1
@@ -537,15 +537,18 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[EversoloData]):
             sw_version=self.device.firmware,
         )
 
-    async def _async_read_settings(self) -> None:
-        """Refresh the slow tier, keeping the last value for anything that fails."""
+    async def _async_read_settings(self, keys: Iterable[str] | None = None) -> None:
+        """Refresh the slow tier (or a subset), keeping the last known values."""
         # An unread profile gates every optional endpoint off; the next cycle
         # picks them up once the device has said what hardware it has. The
         # provisional copy is fine here even before the gates settle: no
         # settings endpoint is gated on DSP or EQ.
         capabilities = self._capabilities or EversoloCapabilities()
+        target_keys = set(keys) if keys is not None else None
 
         for key, (is_supported, fetcher) in SETTINGS_FETCHERS.items():
+            if target_keys is not None and key not in target_keys:
+                continue
             if not is_supported(capabilities):
                 continue
             try:
@@ -557,4 +560,5 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[EversoloData]):
                     exception,
                 )
 
-        self._cycles_since_settings = 0
+        if target_keys is None:
+            self._cycles_since_settings = 0

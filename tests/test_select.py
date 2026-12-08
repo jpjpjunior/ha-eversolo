@@ -27,6 +27,7 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import (
 from custom_components.eversolo.const import (
     SETTINGS_REFRESH_CYCLES,
     SETTING_TAG_ANALOG_PANEL,
+    SETTING_TAG_KNOB_COLOR,
     SETTING_TAG_MASTER_CLOCK,
     SETTING_TAG_SPECTRUM_MODE,
     SETTING_TAG_VU_MODE,
@@ -36,6 +37,7 @@ from .helpers import (
     CHANGE_VISUALIZATION,
     GET_DAC_FILTER,
     GET_INPUT_OUTPUT,
+    GET_KNOB_OPTION,
     GET_MASTER_CLOCK,
     GET_STATE,
     GET_SYSTEM_SETTINGS,
@@ -242,9 +244,9 @@ async def test_a_choice_is_shown_at_once_and_then_confirmed(
     confirming = coordinator.async_refresh_settings
     shown: list[str] = []
 
-    async def _watch() -> None:
+    async def _watch(*args: Any, **kwargs: Any) -> None:
         shown.append(hass.states.get(entity_id).state)
-        await confirming()
+        await confirming(*args, **kwargs)
 
     with patch.object(coordinator, "async_refresh_settings", _watch):
         await _choose(hass, entity_id, "Super Slow Roll-off")
@@ -485,7 +487,7 @@ async def test_a_screen_that_needs_a_second_step_gets_one(
     """
     await _selects(hass, aioclient_mock, _visualization_device(vu=-1, spectrum=-1))
     entity_id = entity_id_for(hass, "_visualization")
-    assert hass.states.get(entity_id).state == "off"
+    assert hass.states.get(entity_id).state == STATE_UNKNOWN
 
     await _choose(hass, entity_id, "vu_meter")
 
@@ -581,3 +583,63 @@ async def test_switching_off_a_screen_that_reports_nothing_writes_nothing(
 
     assert calls_to(aioclient_mock, CHANGE_VISUALIZATION) == 0
     assert hass.states.get(entity_id).state == STATE_UNKNOWN
+
+
+async def test_visualization_reports_unknown_on_home_and_off_is_noop(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Home/apps menu (-1/-1) is not a selectable option; asking for off writes nothing (#99)."""
+    await _selects(hass, aioclient_mock, {GET_STATE: {"json": _screen_showing(-1, -1)}})
+    entity_id = entity_id_for(hass, "_visualization")
+    state = hass.states.get(entity_id)
+
+    assert state.attributes["options"] == ["off", "vu_meter", "spectrum"]
+    assert state.state == STATE_UNKNOWN
+
+    await _choose(hass, entity_id, "off")
+
+    assert calls_to(aioclient_mock, CHANGE_VISUALIZATION) == 0
+
+
+async def test_knob_color_prefers_device_reported_setter_url(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """If a model advertises a setter URL for knob color, write to that URL."""
+    custom_setter = "/SystemSettings/displaySettings/setA10KnobTheme"
+    await _selects(
+        hass,
+        aioclient_mock,
+        {
+            GET_KNOB_OPTION: {
+                "json": {
+                    "status": 200,
+                    "items": [{"tag": SETTING_TAG_KNOB_COLOR, "title": "Knob color"}],
+                }
+            },
+            "/SystemSettings/displaySettings/getKnobBrightness": {
+                "json": {
+                    "status": 200,
+                    "currentValue": 128,
+                    "minValue": 0,
+                    "maxValue": 255,
+                }
+            },
+            "/SystemSettings/displaySettings/getKnobLightColorList": {
+                "json": {
+                    "status": 200,
+                    "currentIndex": 0,
+                    "url": f"{custom_setter}?index=",
+                    "data": [
+                        {"title": "Warm", "index": 0},
+                        {"title": "Cool", "index": 1},
+                    ],
+                }
+            },
+            custom_setter: {"text": '{"status":200}'},
+        },
+    )
+    entity_id = entity_id_for(hass, "_knob_color")
+
+    await _choose(hass, entity_id, "Cool")
+
+    assert query_of(aioclient_mock, custom_setter) == {"index": "1"}

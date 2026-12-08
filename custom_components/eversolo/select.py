@@ -42,6 +42,7 @@ _OPEN_TYPE_SPECTRUM = 1
 class EversoloSelectDescription(SelectEntityDescription):
     """A device select: where its options live, and how a choice is written."""
 
+    settings_key: str
     is_supported: Callable[[EversoloCapabilities], bool]
     read: Callable[[EversoloData], EversoloOptionList]
     write: Callable[
@@ -58,12 +59,23 @@ async def _write_listed(
     await client.async_write_setting(options.setter_url, option.index)
 
 
+async def _write_knob_color(
+    client: EversoloApiClient, options: EversoloOptionList, option: EversoloOption
+) -> None:
+    """Prefer the device-reported setter URL; fall back to the A6 path."""
+    if options.setter_url is not None:
+        await client.async_write_setting(options.setter_url, option.index)
+        return
+    await client.async_set_knob_color(option.index)
+
+
 ENTITY_DESCRIPTIONS: tuple[EversoloSelectDescription, ...] = (
     EversoloSelectDescription(
         key="output_routing",
         translation_key="output_routing",
         icon="mdi:export",
         entity_category=EntityCategory.CONFIG,
+        settings_key="input_output_state",
         is_supported=lambda capabilities: capabilities.has_output_routing,
         read=lambda data: EversoloOptionList.from_outputs(
             data.settings.get("input_output_state")
@@ -77,6 +89,7 @@ ENTITY_DESCRIPTIONS: tuple[EversoloSelectDescription, ...] = (
         translation_key="dac_filter",
         icon="mdi:sine-wave",
         entity_category=EntityCategory.CONFIG,
+        settings_key="dac_filter_state",
         is_supported=lambda capabilities: capabilities.has_analog_panel,
         read=read_option_list("dac_filter_state"),
         write=_write_listed,
@@ -86,6 +99,7 @@ ENTITY_DESCRIPTIONS: tuple[EversoloSelectDescription, ...] = (
         translation_key="upsampling",
         icon="mdi:chart-timeline-variant",
         entity_category=EntityCategory.CONFIG,
+        settings_key="upsampling_state",
         is_supported=lambda capabilities: capabilities.has_analog_panel,
         read=read_option_list("upsampling_state"),
         write=_write_listed,
@@ -95,6 +109,7 @@ ENTITY_DESCRIPTIONS: tuple[EversoloSelectDescription, ...] = (
         translation_key="master_clock",
         icon="mdi:clock-outline",
         entity_category=EntityCategory.CONFIG,
+        settings_key="master_clock_state",
         is_supported=lambda capabilities: capabilities.has_master_clock,
         read=read_option_list("master_clock_state"),
         write=_write_listed,
@@ -104,6 +119,7 @@ ENTITY_DESCRIPTIONS: tuple[EversoloSelectDescription, ...] = (
         translation_key="vu_style",
         icon="mdi:gauge-low",
         entity_category=EntityCategory.CONFIG,
+        settings_key="vu_mode_state",
         is_supported=lambda capabilities: capabilities.has_vu_style,
         read=read_option_list("vu_mode_state"),
         write=_write_listed,
@@ -113,6 +129,7 @@ ENTITY_DESCRIPTIONS: tuple[EversoloSelectDescription, ...] = (
         translation_key="spectrum_style",
         icon="mdi:chart-histogram",
         entity_category=EntityCategory.CONFIG,
+        settings_key="spectrum_mode_state",
         is_supported=lambda capabilities: capabilities.has_spectrum_style,
         read=read_option_list("spectrum_mode_state"),
         write=_write_listed,
@@ -122,15 +139,14 @@ ENTITY_DESCRIPTIONS: tuple[EversoloSelectDescription, ...] = (
         translation_key="knob_color",
         icon="mdi:palette",
         entity_category=EntityCategory.CONFIG,
+        settings_key="knob_color_state",
         is_supported=lambda capabilities: capabilities.has_knob_color,
         read=read_option_list("knob_color_state"),
         # The one write that does not come off the list response: only the A6
         # has a knob, so there is no capture showing whether that list carries
         # a ``url``, and this path is verified on real hardware. See
         # ``async_set_knob_color``.
-        write=lambda client, _options, option: client.async_set_knob_color(
-            option.index
-        ),
+        write=_write_knob_color,
     ),
 )
 
@@ -214,7 +230,9 @@ class EversoloSelect(EversoloEntity, SelectEntity):
         self.async_write_ha_state()
         # Every list here is slow-tier, so confirm the write instead of leaving
         # the select on a guess for up to 30 s.
-        await self.coordinator.async_refresh_settings()
+        await self.coordinator.async_refresh_settings(
+            keys=(self.entity_description.settings_key,)
+        )
 
 
 class EversoloVisualizationSelect(EversoloEntity, SelectEntity):
@@ -277,9 +295,11 @@ class EversoloVisualizationSelect(EversoloEntity, SelectEntity):
 
     @property
     def current_option(self) -> str | None:
-        """The mode as a label, or None while the device has not reported one."""
+        """The mode as a label, or None when unreported or on Home (#99)."""
         mode = self._mode
-        return mode.value if mode is not None else None
+        if mode is None or mode.value not in self.options:
+            return None
+        return mode.value
 
     def _handle_coordinator_update(self) -> None:
         """Take the device's word for it, dropping any guess."""
@@ -293,7 +313,10 @@ class EversoloVisualizationSelect(EversoloEntity, SelectEntity):
         target = EversoloVisualizationMode(option)
 
         mode = self._mode
-        if target is EversoloVisualizationMode.OFF and mode is None:
+        if target is EversoloVisualizationMode.OFF and mode in (
+            None,
+            EversoloVisualizationMode.HOME,
+        ):
             # Off is toggling whatever is up, and nothing here knows what that
             # is — a device that never reports the flags would have the VU
             # meter switched *on* by a request to switch the screen off.

@@ -100,9 +100,9 @@ async def _turn(hass: HomeAssistant, entity_id: str, service: str) -> str:
     confirming = coordinator.async_refresh_settings
     shown: list[str] = []
 
-    async def _watch() -> None:
+    async def _watch(*args, **kwargs) -> None:
         shown.append(hass.states.get(entity_id).state)
-        await confirming()
+        await confirming(*args, **kwargs)
 
     with patch.object(coordinator, "async_refresh_settings", _watch):
         await hass.services.async_call(
@@ -830,3 +830,66 @@ async def test_a_unit_without_a_screensaver_setting_never_gets_the_switch(
         for entity_id in hass.states.async_entity_ids(SWITCH_DOMAIN)
         if "suppress_screensaver" in entity_id
     ]
+
+
+async def test_volume_change_on_playback_capable_source_does_not_fire_keepalive(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    """Volume changes on streaming/local sources do not trigger immediate keep-alive (#98)."""
+    current = {"state": fixture_json("getstate_spotify_disc_loaded.json")}
+    entity_id = await _suppress_screensaver(
+        hass,
+        aioclient_mock,
+        {
+            GET_STATE: answers_with(lambda: current["state"]),
+            GET_SCREENSAVER_TIME_LIST: {
+                "json": fixture_json("getscreensavertimelist.json")
+            },
+            SET_SCREENSAVER_TIME: {"text": '{"status":200}'},
+        },
+    )
+    await hass.services.async_call(
+        SWITCH_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: entity_id}, blocking=True
+    )
+    await advance_cycles(hass, freezer, 1)
+    assert calls_to(aioclient_mock, SET_SCREENSAVER_TIME) == 0
+
+    louder = fixture_json("getstate_spotify_disc_loaded.json")
+    louder["volumeData"]["currenttVolume"] += 1
+    current["state"] = louder
+    await advance_cycles(hass, freezer, 1)
+
+    assert calls_to(aioclient_mock, SET_SCREENSAVER_TIME) == 0
+
+
+async def test_volume_change_on_analog_rca_keeps_screensaver_at_bay(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    """Analog RCA (playType 12) is also playback-blind and fires immediate keep-alive (#98)."""
+    rca_state = fixture_json("getstate_earc_stuck_playing.json")
+    rca_state["playType"] = 12
+    current = {"state": rca_state}
+    entity_id = await _suppress_screensaver(
+        hass,
+        aioclient_mock,
+        {
+            GET_STATE: answers_with(lambda: current["state"]),
+            GET_SCREENSAVER_TIME_LIST: {
+                "json": fixture_json("getscreensavertimelist.json")
+            },
+            SET_SCREENSAVER_TIME: {"text": '{"status":200}'},
+        },
+    )
+    await hass.services.async_call(
+        SWITCH_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: entity_id}, blocking=True
+    )
+    await advance_cycles(hass, freezer, 1)
+    assert calls_to(aioclient_mock, SET_SCREENSAVER_TIME) == 0
+
+    louder = fixture_json("getstate_earc_stuck_playing.json")
+    louder["playType"] = 12
+    louder["volumeData"]["currenttVolume"] += 1
+    current["state"] = louder
+    await advance_cycles(hass, freezer, 1)
+
+    assert calls_to(aioclient_mock, SET_SCREENSAVER_TIME) == 1

@@ -145,9 +145,9 @@ async def test_a_move_is_shown_at_once_and_then_confirmed(
     confirming = coordinator.async_refresh_settings
     shown: list[str] = []
 
-    async def _watch() -> None:
+    async def _watch(*args: Any, **kwargs: Any) -> None:
         shown.append(hass.states.get(entity_id).state)
-        await confirming()
+        await confirming(*args, **kwargs)
 
     with patch.object(coordinator, "async_refresh_settings", _watch):
         await _set(hass, entity_id, 40)
@@ -285,3 +285,32 @@ async def test_a_knob_whose_range_the_device_omits_still_works(
     await _set(hass, entity_id, 100)
 
     assert query_of(aioclient_mock, SET_KNOB_BRIGHTNESS) == {"index": "255"}
+
+
+async def test_knob_brightness_prefers_device_reported_setter_url(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """If a model advertises a setter URL for knob brightness, write to that URL."""
+    custom_setter = "/SystemSettings/displaySettings/setA10KnobBrightness"
+    await _numbers(
+        hass,
+        aioclient_mock,
+        {
+            GET_KNOB_OPTION: {"json": KNOB_OPTION},
+            GET_KNOB_BRIGHTNESS: {
+                "json": {
+                    "status": 200,
+                    "currentValue": 128,
+                    "minValue": 0,
+                    "maxValue": 255,
+                    "url": f"{custom_setter}?index=",
+                }
+            },
+            custom_setter: {"text": '{"status":200}'},
+        },
+    )
+    entity_id = entity_id_for(hass, "_knob_brightness")
+
+    await _set(hass, entity_id, 100)
+
+    assert query_of(aioclient_mock, custom_setter) == {"index": "255"}

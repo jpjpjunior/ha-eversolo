@@ -125,7 +125,12 @@ def test_visualization_options_are_translated() -> None:
     """The one option list we own — the device supplies all the others."""
     states = _load(STRINGS)["entity"]["select"]["visualization"]["state"]
 
-    assert set(states) == {mode.value for mode in EversoloVisualizationMode}
+    selectable = {
+        mode.value
+        for mode in EversoloVisualizationMode
+        if mode is not EversoloVisualizationMode.HOME
+    }
+    assert set(states) == selectable
 
 
 def test_config_flow_strings_cover_every_outcome() -> None:

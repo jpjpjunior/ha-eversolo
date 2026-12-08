@@ -41,6 +41,7 @@ class EversoloSwitchDescription(SwitchEntityDescription):
     setting_tag: str
     is_supported: Callable[[EversoloCapabilities], bool]
     write: Callable[[EversoloApiClient, bool], Awaitable[None]]
+    settings_key: str = "system_settings"
 
 
 ENTITY_DESCRIPTIONS: tuple[EversoloSwitchDescription, ...] = (
@@ -61,6 +62,7 @@ ENTITY_DESCRIPTIONS: tuple[EversoloSwitchDescription, ...] = (
         # The main tree only points at the subwoofer page; the toggle itself is
         # inside it, which is why the tag is not the one the gate reads.
         setting_tag=SETTING_TAG_SUBWOOFER_SWITCH,
+        settings_key="sub_output_option",
         is_supported=lambda capabilities: capabilities.has_subwoofer,
         write=lambda client, enabled: client.async_set_subwoofer_output(enabled),
     ),
@@ -167,7 +169,9 @@ class EversoloSwitch(EversoloEntity, SwitchEntity):
         self.async_write_ha_state()
         # The tree is slow-tier, so confirm the write instead of leaving the
         # switch on a guess for up to 30 s.
-        await self.coordinator.async_refresh_settings()
+        await self.coordinator.async_refresh_settings(
+            keys=(self.entity_description.settings_key,)
+        )
 
 
 class EversoloScreenSwitch(EversoloEntity, SwitchEntity, RestoreEntity):
@@ -272,7 +276,7 @@ class EversoloScreenSwitch(EversoloEntity, SwitchEntity, RestoreEntity):
         self.async_write_ha_state()
         # The tree is slow-tier, so confirm the write against the device's
         # own label instead of leaving the switch on a guess for up to 30 s.
-        await self.coordinator.async_refresh_settings()
+        await self.coordinator.async_refresh_settings(keys=("power_option",))
 
 
 class EversoloScreensaverSuppressSwitch(EversoloEntity, SwitchEntity, RestoreEntity):

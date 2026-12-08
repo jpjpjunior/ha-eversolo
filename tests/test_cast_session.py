@@ -21,12 +21,15 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClien
 
 from custom_components.eversolo.api import EversoloApiClient
 from custom_components.eversolo.cast_session import (
+    CastCoordinateError,
     CastHandshake,
     CastPacket,
     CastSession,
     CastSessionError,
     PacketFlag,
     PacketType,
+    TouchAction,
+    encode_touch_event,
     read_packet,
 )
 
@@ -70,6 +73,14 @@ class _FakeWriter:
     def __init__(self) -> None:
         """Start unclosed, as a freshly connected writer would be."""
         self.closed = False
+        self.written = bytearray()
+
+    def write(self, data: bytes) -> None:
+        """Buffer outbound bytes for inspection."""
+        self.written.extend(data)
+
+    async def drain(self) -> None:
+        """No socket buffer to flush."""
 
     def close(self) -> None:
         """Record that the session closed this writer."""
@@ -310,3 +321,83 @@ async def test_session_teardown_failure_is_swallowed_not_raised(
         # Reaching here without an exception propagating is the assertion.
 
     assert fake_writer.closed
+
+
+async def test_session_times_out_and_tears_down_when_connect_hangs(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A hanging TCP connect fails fast and releases the device-side session."""
+    aioclient_mock.get(f"{BASE_URL}{SETCASTMODE}", json=HANDSHAKE_PAYLOAD)
+
+    async def _hang(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    with (
+        patch(
+            "custom_components.eversolo.cast_session.asyncio.open_connection",
+            _hang,
+        ),
+        patch("custom_components.eversolo.cast_session._CONNECT_TIMEOUT_SECONDS", 0.01),
+        pytest.raises(CastSessionError, match="could not connect"),
+    ):
+        async with CastSession(_client(hass)):
+            pass
+
+    assert any(
+        url.path == SETCASTMODE and dict(url.query).get("mode") == "0"
+        for _, url, *_ in aioclient_mock.mock_calls
+    )
+
+
+# ------------------------------------------------------------------
+# Touch input encoding & bounds validation (#40).
+# ------------------------------------------------------------------
+
+
+def test_encode_touch_event_matches_the_captured_wire_bytes() -> None:
+    """Exact big-endian wire sequences verified live on v1.1.80 (#40)."""
+    assert encode_touch_event(TouchAction.DOWN, 480, 180) == bytes.fromhex(
+        "00000000 00000000 000001e0 000000b4"
+    )
+    assert encode_touch_event(TouchAction.UP, 480, 180) == bytes.fromhex(
+        "00000001 00000000 000001e0 000000b4"
+    )
+
+
+async def test_session_tap_writes_down_then_up_packets(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """``async_tap`` sends DOWN followed by UP over the open cast socket."""
+    aioclient_mock.get(f"{BASE_URL}{SETCASTMODE}", json=HANDSHAKE_PAYLOAD)
+    fake_writer = _FakeWriter()
+
+    with patch(
+        "custom_components.eversolo.cast_session.asyncio.open_connection",
+        AsyncMock(return_value=(_reader_with(b""), fake_writer)),
+    ):
+        async with CastSession(_client(hass)) as session:
+            await session.async_tap(480, 180)
+
+    assert bytes(fake_writer.written) == (
+        encode_touch_event(TouchAction.DOWN, 480, 180)
+        + encode_touch_event(TouchAction.UP, 480, 180)
+    )
+
+
+@pytest.mark.parametrize(("x", "y"), [(-1, 0), (0, -1), (960, 0), (0, 360)])
+async def test_session_tap_rejects_coordinates_outside_stream_bounds(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, x: int, y: int
+) -> None:
+    """Out-of-range coordinates raise without writing a single byte to the socket."""
+    aioclient_mock.get(f"{BASE_URL}{SETCASTMODE}", json=HANDSHAKE_PAYLOAD)
+    fake_writer = _FakeWriter()
+
+    with patch(
+        "custom_components.eversolo.cast_session.asyncio.open_connection",
+        AsyncMock(return_value=(_reader_with(b""), fake_writer)),
+    ):
+        async with CastSession(_client(hass)) as session:
+            with pytest.raises(CastCoordinateError):
+                await session.async_tap(x, y)
+
+    assert fake_writer.written == bytearray()

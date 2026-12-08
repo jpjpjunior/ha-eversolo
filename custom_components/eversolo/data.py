@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterator, Mapping
 from .const import (
     INPUT_INTERNAL_PLAYER,
     NAME,
+    PLAY_TYPES_PLAYBACK_BLIND,
     POWER_TAG_SCREEN,
     SCREEN_LABELS_WHEN_OFF,
     SCREEN_LABELS_WHEN_ON,
@@ -241,6 +242,16 @@ class EversoloPlayback:
         on both.
         """
         return self.play_status == 1 and self.can_change_play_status
+
+    @property
+    def is_playback_blind(self) -> bool:
+        """True on passthrough inputs where ``is_playing`` cannot see audio.
+
+        Cites ``is_playing``: on TV/eARC (11) and analog RCA (12) the device
+        leaves ``playStatus`` stuck at 1 with ``can_change_play_status`` False,
+        so a volume nudge is the only presence signal available (#98).
+        """
+        return self.play_type in PLAY_TYPES_PLAYBACK_BLIND
 
     @property
     def is_cd(self) -> bool:
@@ -512,6 +523,7 @@ class EversoloVisualizationMode(StrEnum):
     OFF = "off"
     VU_METER = "vu_meter"
     SPECTRUM = "spectrum"
+    HOME = "home"
 
 
 @dataclass(frozen=True, slots=True)
@@ -543,6 +555,8 @@ class EversoloVisualization:
             return EversoloVisualizationMode.SPECTRUM
         if (self.vu_mode or 0) >= 1:
             return EversoloVisualizationMode.VU_METER
+        if self.vu_mode == -1 and self.spectrum_mode == -1:
+            return EversoloVisualizationMode.HOME
         return EversoloVisualizationMode.OFF
 
     @classmethod

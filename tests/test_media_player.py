@@ -830,9 +830,9 @@ async def test_the_new_source_shows_while_the_confirm_read_is_in_flight(
     confirming = coordinator.async_refresh_settings
     shown: list[str] = []
 
-    async def _watch() -> None:
+    async def _watch(*args, **kwargs) -> None:
         shown.append(hass.states.get(entity_id).attributes["source"])
-        await confirming()
+        await confirming(*args, **kwargs)
 
     with patch.object(coordinator, "async_refresh_settings", _watch):
         await _call(hass, SERVICE_SELECT_SOURCE, entity_id, **{ATTR_INPUT_SOURCE: "TV"})

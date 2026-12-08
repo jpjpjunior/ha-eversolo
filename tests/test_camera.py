@@ -18,16 +18,24 @@ from unittest.mock import AsyncMock, Mock, patch
 import aiohttp
 import av
 import pytest
+from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
-from custom_components.eversolo.camera import _FrameCollector, _async_stream_live_view
+from custom_components.eversolo.camera import (
+    SERVICE_TAP_PANEL,
+    _FrameCollector,
+    _async_stream_live_view,
+)
 from custom_components.eversolo.cast_session import (
+    CastCoordinateError,
     CastPacket,
     CastSessionError,
     PacketFlag,
     PacketType,
 )
+from custom_components.eversolo.const import DOMAIN
 
 from .helpers import (
     SETCASTMODE,
@@ -51,12 +59,17 @@ class _FakeCastSession:
     """
 
     def __init__(
-        self, packets: list[CastPacket] | None, aenter_error: Exception | None
+        self,
+        packets: list[CastPacket] | None,
+        aenter_error: Exception | None,
+        tap_error: Exception | None = None,
     ) -> None:
         self._packets = list(packets or [])
         self._aenter_error = aenter_error
+        self._tap_error = tap_error
         self.entered = False
         self.exited = False
+        self.taps: list[tuple[int, int]] = []
 
     async def __aenter__(self) -> _FakeCastSession:
         if self._aenter_error is not None:
@@ -72,6 +85,12 @@ class _FakeCastSession:
         if not self._packets:
             raise CastSessionError("fake cast session ran out of packets")
         return self._packets.pop(0)
+
+    async def async_tap(self, x: int, y: int) -> None:
+        """Record a tap or raise a configured error."""
+        if self._tap_error is not None:
+            raise self._tap_error
+        self.taps.append((x, y))
 
 
 def _patched_cast_session(
@@ -552,3 +571,136 @@ async def test_live_stream_releases_the_session_on_an_abrupt_viewer_disconnect(
 
     assert session.entered
     assert session.exited
+
+
+# ------------------------------------------------------------------
+# FPS throttling & explicit touch input (#40).
+# ------------------------------------------------------------------
+
+
+def test_frame_collector_throttles_jpeg_encoding_when_configured() -> None:
+    """Throttling skips redundant JPEG encodes while still decoding H.264."""
+    collector = _FrameCollector(min_encode_interval=1.0)
+
+    with patch(
+        "custom_components.eversolo.camera.time.monotonic",
+        side_effect=[10.0, 10.1, 11.2],
+    ):
+        first = collector.feed(CAPTURE_H264)
+        throttled = collector.feed(CAPTURE_H264)
+        next_due = collector.feed(CAPTURE_H264)
+
+    assert first is not None and first.startswith(b"\xff\xd8")
+    assert throttled is None
+    assert next_due is not None and next_due.startswith(b"\xff\xd8")
+
+
+async def test_snapshot_and_live_stream_never_emit_touch_events(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Safety invariant (#40): viewing the panel can never inject touch input."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity = entity_object(hass, entity_id_for(hass, "_panel_camera"))
+    snapshot_session = _FakeCastSession(
+        packets=[
+            CastPacket(
+                type=PacketType.VIDEO,
+                flag=PacketFlag.KEY_FRAME,
+                pts=1,
+                data=CAPTURE_H264,
+            )
+        ],
+        aenter_error=None,
+    )
+    stream_session = _FakeCastSession(
+        packets=[
+            CastPacket(
+                type=PacketType.VIDEO,
+                flag=PacketFlag.KEY_FRAME,
+                pts=2,
+                data=CAPTURE_H264,
+            )
+        ],
+        aenter_error=None,
+    )
+    request = _FakeStreamRequest(_FakeTransport(closing_after=1))
+    response = _FakeMjpegResponse()
+
+    with (
+        _patched_cast_session_sequence([snapshot_session, stream_session]),
+        patch("custom_components.eversolo.camera.asyncio.sleep", AsyncMock()),
+    ):
+        await entity.async_camera_image()
+        await _async_stream_live_view(client=None, request=request, response=response)
+
+    assert snapshot_session.taps == []
+    assert stream_session.taps == []
+
+
+async def test_tap_panel_service_injects_tap_and_tears_down_session(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Explicit ``eversolo.tap_panel`` action sends one tap and closes its session."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+    session = _FakeCastSession(packets=None, aenter_error=None)
+
+    with patch("custom_components.eversolo.camera.CastSession", lambda client: session):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_TAP_PANEL,
+            {ATTR_ENTITY_ID: entity_id, "x": 480, "y": 180},
+            blocking=True,
+        )
+
+    assert session.entered and session.exited
+    assert session.taps == [(480, 180)]
+
+
+async def test_tap_panel_service_rejects_out_of_bounds_coordinates(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Coordinates outside the stream's resolution surface as ServiceValidationError."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+    session = _FakeCastSession(
+        packets=None,
+        aenter_error=None,
+        tap_error=CastCoordinateError("outside 960x360 stream bounds"),
+    )
+
+    with (
+        patch("custom_components.eversolo.camera.CastSession", lambda client: session),
+        pytest.raises(ServiceValidationError),
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_TAP_PANEL,
+            {ATTR_ENTITY_ID: entity_id, "x": 960, "y": 180},
+            blocking=True,
+        )
+
+    assert session.exited
+
+
+async def test_tap_panel_service_fails_legibly_when_device_unreachable(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """An offline or unreachable streamer raises HomeAssistantError."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+
+    with (
+        _patched_cast_session(aenter_error=CastSessionError("offline")),
+        pytest.raises(HomeAssistantError),
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_TAP_PANEL,
+            {ATTR_ENTITY_ID: entity_id, "x": 100, "y": 100},
+            blocking=True,
+        )

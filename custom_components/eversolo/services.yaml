@@ -1,0 +1,24 @@
+tap_panel:
+  target:
+    entity:
+      integration: eversolo
+      domain: camera
+  fields:
+    x:
+      required: true
+      example: 480
+      selector:
+        number:
+          min: 0
+          max: 4096
+          step: 1
+          mode: box
+    y:
+      required: true
+      example: 180
+      selector:
+        number:
+          min: 0
+          max: 4096
+          step: 1
+          mode: box

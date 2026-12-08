@@ -173,5 +173,21 @@
                 "name": "Suppress screensaver during playback"
             }
         }
+    },
+    "services": {
+        "tap_panel": {
+            "name": "Tap panel",
+            "description": "Inject a finger tap on the streamer's front panel using the panel stream's coordinate space.",
+            "fields": {
+                "x": {
+                    "name": "X coordinate",
+                    "description": "Horizontal pixel position in the cast video stream (0 is the left edge)."
+                },
+                "y": {
+                    "name": "Y coordinate",
+                    "description": "Vertical pixel position in the cast video stream (0 is the top edge)."
+                }
+            }
+        }
     }
 }

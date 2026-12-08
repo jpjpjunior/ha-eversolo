@@ -32,6 +32,7 @@ from .entity import EversoloEntity, async_add_capability_gated
 class EversoloNumberDescription(NumberEntityDescription):
     """A device slider: where its range is read, and how a value is written."""
 
+    settings_key: str
     is_supported: Callable[[EversoloCapabilities], bool]
     read: Callable[[EversoloData], EversoloLevel]
     write: Callable[[EversoloApiClient, EversoloLevel, int], Awaitable[None]]
@@ -57,6 +58,16 @@ async def _write_slider(
     await client.async_write_setting(level.setter_url, index)
 
 
+async def _write_knob_brightness(
+    client: EversoloApiClient, level: EversoloLevel, index: int
+) -> None:
+    """Prefer the device-reported setter URL; fall back to the A6 path."""
+    if level.setter_url is not None:
+        await client.async_write_setting(level.setter_url, index)
+        return
+    await client.async_set_knob_brightness(index)
+
+
 ENTITY_DESCRIPTIONS: tuple[EversoloNumberDescription, ...] = (
     EversoloNumberDescription(
         key="screen_brightness",
@@ -68,6 +79,7 @@ ENTITY_DESCRIPTIONS: tuple[EversoloNumberDescription, ...] = (
         native_step=1,
         native_unit_of_measurement=PERCENTAGE,
         mode=NumberMode.SLIDER,
+        settings_key="screen_brightness",
         is_supported=lambda capabilities: capabilities.has_screen_brightness,
         read=_slider("screen_brightness"),
         write=_write_slider,
@@ -82,6 +94,7 @@ ENTITY_DESCRIPTIONS: tuple[EversoloNumberDescription, ...] = (
         native_step=1,
         native_unit_of_measurement=PERCENTAGE,
         mode=NumberMode.SLIDER,
+        settings_key="knob_brightness",
         is_supported=lambda capabilities: capabilities.has_knob,
         # Both halves hedge the same way, for the same reason: only the A6 has
         # a knob, so no capture shows whether ``getKnobBrightness`` reports a
@@ -92,7 +105,7 @@ ENTITY_DESCRIPTIONS: tuple[EversoloNumberDescription, ...] = (
         read=lambda data: _slider("knob_brightness")(data).assuming_maximum(
             KNOB_BRIGHTNESS_MAX
         ),
-        write=lambda client, _level, index: client.async_set_knob_brightness(index),
+        write=_write_knob_brightness,
     ),
 )
 
@@ -162,4 +175,6 @@ class EversoloNumber(EversoloEntity, NumberEntity):
         self.async_write_ha_state()
         # Both sliders are slow-tier, so confirm the write instead of leaving
         # the number on a guess for up to 30 s.
-        await self.coordinator.async_refresh_settings()
+        await self.coordinator.async_refresh_settings(
+            keys=(self.entity_description.settings_key,)
+        )

@@ -68,6 +68,11 @@ QUEUE_ACTION_PLAY = 3
 # optional MusicBrainz lookup (#18) targets.
 PLAY_TYPE_BLUETOOTH = 4
 
+# Top-level ``playType`` values for inert passthrough inputs (11 = TV/eARC,
+# 12 = analog RCA) where the device leaves ``playStatus`` stuck at 1 with
+# ``isCanChangePlayStatus`` false — see ``EversoloPlayback.is_playing`` (#98).
+PLAY_TYPES_PLAYBACK_BLIND = frozenset({11, 12})
+
 # Top-level ``loopModel`` values, live-verified (ticket 14, 2026-08-22) against
 # observed skip order and end-of-track/end-of-queue behaviour — deliberately
 # not the usual "0 = off" convention. See ``EversoloPlayback.loop_model``.

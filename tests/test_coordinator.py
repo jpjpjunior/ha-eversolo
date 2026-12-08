@@ -17,6 +17,7 @@ from custom_components.eversolo.const import (
 from custom_components.eversolo.data import EversoloData
 
 from .helpers import (
+    GET_MASTER_CLOCK,
     GET_MODEL,
     GET_POWER_OPTION,
     GET_SCREEN_BRIGHTNESS,
@@ -463,3 +464,25 @@ async def test_the_power_menu_is_polled_on_the_settings_tier(
 
     assert calls_to(aioclient_mock, GET_POWER_OPTION) > reads_after_setup
     assert calls_to(aioclient_mock, GET_SCREEN_BRIGHTNESS) > 1
+
+
+async def test_targeted_settings_refresh_reads_only_requested_key(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    """Targeted refresh polls one endpoint and leaves the full-refresh cadence intact."""
+    prime_device(aioclient_mock)
+    entry = await _setup(hass)
+    coordinator = entry.runtime_data
+
+    brightness_before = calls_to(aioclient_mock, GET_SCREEN_BRIGHTNESS)
+    clock_before = calls_to(aioclient_mock, GET_MASTER_CLOCK)
+
+    await coordinator.async_refresh_settings(keys=("screen_brightness",))
+
+    assert calls_to(aioclient_mock, GET_SCREEN_BRIGHTNESS) == brightness_before + 1
+    assert calls_to(aioclient_mock, GET_MASTER_CLOCK) == clock_before
+
+    # The periodic full settings refresh still fires on schedule.
+    await _advance(hass, freezer, SETTINGS_REFRESH_CYCLES)
+
+    assert calls_to(aioclient_mock, GET_MASTER_CLOCK) == clock_before + 1

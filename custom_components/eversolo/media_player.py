@@ -502,7 +502,7 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         self._expect(source=source)
         # The input list is slow-tier, so confirm the write instead of waiting
         # up to 30 s for the next settings cycle.
-        await self.coordinator.async_refresh_settings()
+        await self.coordinator.async_refresh_settings(keys=("input_output_state",))
 
     async def _async_play_cd(self) -> None:
         """Make an already-loaded disc audible (#36).
