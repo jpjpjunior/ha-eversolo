@@ -17,6 +17,7 @@ TO_REDACT = {
     "host",
     "ip",
     "mac",
+    "duuid",
     "net_mac",
     "wif_mac",
     "password",

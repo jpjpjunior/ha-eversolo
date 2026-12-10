@@ -1,30 +1,23 @@
 # Test harness for the mocked-HTTP seam. Pinned to the phcc release that actually requires
 # homeassistant==2026.8.2 (its own METADATA's Requires-Dist, not just a nearby version) — giving
 # aioclient_mock, the hass fixture, and enable_custom_integrations. requirements.txt is pinned to
-# match; earlier comments here claimed both matched 2026.4.0, which was never true for this phcc
-# release and only surfaced when the dev venv actually installed exactly what was pinned.
+# match.
 pytest-homeassistant-custom-component==0.13.356
 
-# Matches manifest.json's requirements pin — HA installs this itself in a real
-# deployment, but the test environment needs its own copy since coordinator.py
-# imports wake_on_lan.py transitively.
+# Satisfies manifest.json's wakeonlan>=3.1.0 floor in the local/CI test environment
+# (coordinator.py imports wake_on_lan.py transitively).
 wakeonlan==4.0.0
 
-# Matches the bundled homeassistant==2026.8.2's own pin for the ssdp
-# integration (components/ssdp/manifest.json) — HA installs this itself in a
-# real deployment, but the test environment needs its own copy since
-# config_flow.py now imports homeassistant.components.ssdp directly (#27).
+# Required by homeassistant.components.ssdp, which config_flow.py imports directly (#27).
+# Bumped ahead of 2026.8.2's 0.47.1 pin to pick up the CVE-2026-75515 / IPv6 SSRF fix.
 async-upnp-client==0.48.1
 
 # manifest.json only floors this (av>=16.0.1, #80) since HA Core bundles its own exact av pin
-# and eversolo must not fight it — but the test environment still needs one concrete version
-# installed. Pinned to av==18.1.0, the version homeassistant==2026.8.2 above actually bundles
-# (its package_constraints.txt), so camera.py's PyAV-facing code is tested against what a real
-# deployment installs, not an arbitrary older version that happens to satisfy the floor.
-av==18.1.0
+# and eversolo must not fight it — the test environment still needs one concrete version
+# installed. Uses 18.1.1 (18.1.0 was yanked on PyPI for an audio double-free bug).
+av==18.1.1
 
 # Not in manifest.json — homeassistant.components.camera.img_util imports this
 # unconditionally at module level (no try/except), so it has to be installed
-# for tests to even collect test_camera.py, the same way async-upnp-client
-# above stands in for what a real deployment's own camera platform installs.
+# for tests to even collect test_camera.py.
 PyTurboJPEG==1.8.0

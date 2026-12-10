@@ -3,7 +3,7 @@
 [![License][license-shield]](LICENSE)
 [![hacs][hacsbadge]][hacs]
 
-_Enhanced Home Assistant integration for [Eversolo](https://www.eversolo.com/) streamers, optimized for performance, interactive panel control, and **DMP-A10** support._
+_Enhanced Home Assistant integration for [Eversolo](https://www.eversolo.com/) streamers, optimized for performance, interactive panel control, and **DMP-A10** readiness._
 
 Built on top of [tmeynell/ha-eversolo](https://github.com/tmeynell/ha-eversolo).
 
@@ -14,11 +14,13 @@ This custom component integrates Eversolo streamers into
 LAN — no cloud account, no vendor app, and nothing to log into.
 
 It targets Eversolo's **DMP-A** lineup, with active focus on the flagship
-**DMP-A10** alongside the **DMP-A8** (Gen 1/2) and **DMP-A6**. Entities are
-created dynamically from what your specific unit reports over its local
-port-9529 API, so features like the volume knob, master clock, subwoofer
-output, CD drive, analog DAC panel, and DSP/EQ diagnostics appear automatically
-when supported by your hardware.
+**DMP-A10** alongside the **DMP-A8** (Gen 1/2) and **DMP-A6**. **Verified on
+DMP-A8 Gen 2 (firmware v1.1.50–v1.1.80); DMP-A10 admission is supported and
+A10-ready paths are implemented from A-series API behavior, with live DMP-A10
+hardware verification pending.** Entities are created dynamically from what
+your specific unit reports over its local port-9529 API, so features like the
+volume knob, master clock, subwoofer output, CD drive, analog DAC panel, and
+DSP/EQ diagnostics appear automatically when supported by your hardware.
 
 Setup currently admits any device whose model starts with `DMP-A`. For
 unofficial testing on PLAY or T-series (T8/T10) units, see
@@ -139,6 +141,19 @@ own current screensaver timeout while playback is active, resetting the idle
 clock without altering your configured timeout. On playback-blind passthrough
 inputs (TV/eARC and analog RCA), any detected volume change also resets the
 screensaver clock immediately. Off by default.
+
+That re-write is also, incidentally, the only way this integration ever
+touches the screen itself: if the device is already sitting on its
+screensaver (or the screen is off) when a keep-alive cycle fires, the write
+dismisses it back to the now-playing screen — confirmed live against a real
+unit.
+
+**A couple of images are loaded straight from the device, unencrypted.** The
+Input sensor's icon, and occasionally the media player's now-playing picture
+(a small source badge, not real album art — never shown for Bluetooth), come
+directly from the device over plain `http://` rather than through Home
+Assistant. If you access your Home Assistant over `https://`, your browser
+may block these as insecure ("mixed content").
 
 **Power buttons and the media player's power controls do the same thing.**
 On models that support remote power-on, turning the media player on sends a

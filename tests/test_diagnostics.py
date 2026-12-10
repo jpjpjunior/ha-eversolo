@@ -29,6 +29,7 @@ async def test_diagnostics_returns_redacted_snapshot(
     assert diag["coordinator"]["last_update_success"] is True
     assert "system_settings" in diag["settings"]
     assert diag["raw_probes"]["getModel"]["net_mac"] == REDACTED
+    assert diag["raw_probes"]["getModel"]["duuid"] == REDACTED
     assert diag["raw_probes"]["getModel"]["model"] == "DMP-A8 Gen 2"
     assert isinstance(diag["raw_probes"]["getKnobSettingOption"], dict)
     assert HOST not in str(diag)
