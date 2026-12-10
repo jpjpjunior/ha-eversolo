@@ -39,6 +39,19 @@ def _select_states(hass: HomeAssistant) -> list:
     ]
 
 
+def _device_for(hass: HomeAssistant, entry_id: str) -> dr.DeviceEntry | None:
+    """Look up the device registry entry for this config entry without async_get_device."""
+    registry = dr.async_get(hass)
+    return next(
+        (
+            device
+            for device in dr.async_entries_for_config_entry(registry, entry_id)
+            if (DOMAIN, entry_id) in device.identifiers
+        ),
+        None,
+    )
+
+
 async def test_both_tiers_land_in_runtime_data(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
@@ -195,7 +208,7 @@ async def test_identity_reaches_the_registry_once_the_device_answers(
     prime_device(aioclient_mock, {GET_STATE: {"exc": aiohttp.ClientError("offline")}})
     entry = await _setup(hass)
 
-    device = dr.async_get(hass).async_get_device({(DOMAIN, entry.entry_id)})
+    device = _device_for(hass, entry.entry_id)
     assert device.model is None
 
     # The unit comes back; the profile read is retried until it lands, so what
@@ -205,7 +218,7 @@ async def test_identity_reaches_the_registry_once_the_device_answers(
     await _advance(hass, freezer, SETTINGS_REFRESH_CYCLES)
 
     assert entry.runtime_data.last_update_success is True
-    device = dr.async_get(hass).async_get_device({(DOMAIN, entry.entry_id)})
+    device = _device_for(hass, entry.entry_id)
     assert device.model == "DMP-A8 Gen 2"
     assert device.sw_version == "v1.1.50"
 
@@ -222,7 +235,7 @@ async def test_a_rename_on_the_device_reaches_the_registry(
     prime_device(aioclient_mock)
     entry = await _setup(hass)
 
-    device = dr.async_get(hass).async_get_device({(DOMAIN, entry.entry_id)})
+    device = _device_for(hass, entry.entry_id)
     assert device.name == "Eversolo DMP-A8 Gen 2"
     (media_player_entity_id,) = hass.states.async_entity_ids("media_player")
 
@@ -232,7 +245,7 @@ async def test_a_rename_on_the_device_reaches_the_registry(
     prime_device(aioclient_mock, {GET_STATE: {"json": renamed_state}})
     await _advance(hass, freezer, 1)
 
-    device = dr.async_get(hass).async_get_device({(DOMAIN, entry.entry_id)})
+    device = _device_for(hass, entry.entry_id)
     assert device.name == "Eversolo Living Room Streamer"
     # The rename doesn't disturb anything else identity carries, nor the
     # entity_id automations key off (#73's explicit constraint) — only the
@@ -259,7 +272,7 @@ async def test_a_blank_live_device_name_does_not_wipe_the_tracked_name(
     prime_device(aioclient_mock, {GET_STATE: {"json": blanked_state}})
     await _advance(hass, freezer, 1)
 
-    device = dr.async_get(hass).async_get_device({(DOMAIN, entry.entry_id)})
+    device = _device_for(hass, entry.entry_id)
     assert device.name == "Eversolo DMP-A8 Gen 2"
 
 
@@ -441,7 +454,7 @@ async def test_identity_lands_while_the_gates_are_still_waiting(
 
     assert entry.runtime_data.capabilities_settled is False
     assert entry.runtime_data.data.device.model == "DMP-A8 Gen 2"
-    device = dr.async_get(hass).async_get_device({(DOMAIN, entry.entry_id)})
+    device = _device_for(hass, entry.entry_id)
     assert device.model == "DMP-A8 Gen 2"
     assert device.sw_version == "v1.1.50"
 

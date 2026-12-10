@@ -519,8 +519,15 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[EversoloData]):
         ``name`` alone, again whenever ``_track_device_name`` sees it move.
         """
         registry = dr.async_get(self.hass)
-        device = registry.async_get_device(
-            identifiers={(DOMAIN, self.config_entry.entry_id)}
+        device = next(
+            (
+                entry
+                for entry in dr.async_entries_for_config_entry(
+                    registry, self.config_entry.entry_id
+                )
+                if (DOMAIN, self.config_entry.entry_id) in entry.identifiers
+            ),
+            None,
         )
         if device is None:
             return
