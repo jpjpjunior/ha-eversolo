@@ -12,9 +12,15 @@ pytest-homeassistant-custom-component==0.13.356
 wakeonlan==4.0.0
 
 # Required by homeassistant.components.ssdp, which config_flow.py imports (#27).
-# Deliberately ahead of 2026.8.2's 0.47.1 pin (0.47.1 already included the
-# CVE-2026-75515 SSRF fix; 0.48.2 adds the IPv6 zone-ID fix #317 and malformed
-# DIDL-Lite handling #320, matching HA 2026.10.4's ssdp pin).
+# Deliberately ahead of every deployment: 2026.8.2 pins 0.47.1 (which already
+# carries the CVE-2026-75515 SSRF fix) and even 2026.10.4 pins 0.48.2 (the IPv6
+# zone-ID fix #317 and malformed DIDL-Lite handling #320). 0.49.1 goes past both
+# for the library's own current fixes — 0.49.0 adds GHSA-3w9h-mmq8-jq86
+# (RecursionError DoS on malformed device descriptions) and drops Python 3.10;
+# 0.49.1 is a re-subscription logging fix (#342). Its behaviour deltas (DMR
+# transport actions wait up to 30 s; timed-out requests are no longer re-sent)
+# touch the DMR playback path this integration never exercises — ssdp discovery
+# is all it uses — and the full suite passes on exactly this pin.
 async-upnp-client==0.49.1
 
 # manifest.json only floors this (av>=16.0.1, #80) so it never fights HA Core's

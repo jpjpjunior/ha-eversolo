@@ -6,8 +6,7 @@ on:
     - cron:  "0 0 * * *"
   push:
     branches:
-      - "main"
-      - "dmp-a10-enhancements"
+      - "**"
   pull_request:
     branches:
       - "main"
