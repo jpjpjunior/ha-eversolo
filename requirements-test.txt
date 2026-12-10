@@ -1,23 +1,27 @@
-# Test harness for the mocked-HTTP seam. Pinned to the phcc release that actually requires
-# homeassistant==2026.8.2 (its own METADATA's Requires-Dist, not just a nearby version) — giving
-# aioclient_mock, the hass fixture, and enable_custom_integrations. requirements.txt is pinned to
-# match.
+# Local/CI test-environment pins.
+# Core test harness tracks homeassistant==2026.8.2; individual runtime-shared
+# libraries below that sit ahead of 2026.8.2's bundle are marked explicitly as
+# deliberately ahead of deployment.
+
+# Pinned to the phcc release whose METADATA requires homeassistant==2026.8.2,
+# matching requirements.txt.
 pytest-homeassistant-custom-component==0.13.356
 
-# Satisfies manifest.json's wakeonlan>=3.1.0 floor in the local/CI test environment
-# (coordinator.py imports wake_on_lan.py transitively).
+# Deliberately ahead of deployment (satisfies manifest.json's wakeonlan>=3.1.0
+# floor; coordinator.py imports wake_on_lan.py transitively).
 wakeonlan==4.0.0
 
-# Required by homeassistant.components.ssdp, which config_flow.py imports directly (#27).
-# Bumped ahead of 2026.8.2's 0.47.1 pin to pick up the CVE-2026-75515 / IPv6 SSRF fix.
-async-upnp-client==0.48.1
+# Required by homeassistant.components.ssdp, which config_flow.py imports (#27).
+# Deliberately ahead of 2026.8.2's 0.47.1 pin (0.47.1 already included the
+# CVE-2026-75515 SSRF fix; 0.48.2 adds the IPv6 zone-ID fix #317 and malformed
+# DIDL-Lite handling #320, matching HA 2026.10.4's ssdp pin).
+async-upnp-client==0.48.2
 
-# manifest.json only floors this (av>=16.0.1, #80) since HA Core bundles its own exact av pin
-# and eversolo must not fight it — the test environment still needs one concrete version
-# installed. Uses 18.1.1 (18.1.0 was yanked on PyPI for an audio double-free bug).
+# manifest.json only floors this (av>=16.0.1, #80) so it never fights HA Core's
+# bundled av pin. Deliberately ahead of 2026.8.2's 17.0.1 pin; uses 18.1.1
+# (18.1.0 was yanked on PyPI for an audio double-free bug).
 av==18.1.1
 
-# Not in manifest.json — homeassistant.components.camera.img_util imports this
-# unconditionally at module level (no try/except), so it has to be installed
-# for tests to even collect test_camera.py.
+# Matches 2026.8.2's camera requirement — homeassistant.components.camera.img_util
+# imports this unconditionally at module level, so test collection needs it.
 PyTurboJPEG==1.8.0

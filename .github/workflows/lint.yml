@@ -1,12 +1,15 @@
 name: "Lint"
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - "main"
+      - "dmp-a10-enhancements"
   pull_request:
     branches:
       - "main"
+      - "dmp-a10-enhancements"
 
 jobs:
   ruff:
