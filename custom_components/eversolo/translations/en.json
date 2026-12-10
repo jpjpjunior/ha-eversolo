@@ -205,7 +205,7 @@
             "fields": {
                 "taps": {
                     "name": "Taps",
-                    "description": "The tap sequence, in order. Each entry is {x, y, delay_ms}: delay_ms is how long to wait before that tap (0 to tap immediately), so a recipe can absorb the page transition its later taps assume."
+                    "description": "The tap sequence, in order. Each entry is a tap: x and y give the position, and delay_ms (0 by default) is how long to wait before that tap, so a recipe can absorb the page transition its later taps assume."
                 }
             }
         }
