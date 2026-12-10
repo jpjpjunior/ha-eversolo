@@ -1,6 +1,9 @@
 {
   "domain": "eversolo",
   "name": "Eversolo",
+  "categories": [
+    "media_entertainment.speakers_audio"
+  ],
   "codeowners": [
     "@tmeynell"
   ],
