@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import aiohttp
 import pytest
+import voluptuous as vol
 from homeassistant.components.media_player import (
     ATTR_INPUT_SOURCE,
     ATTR_MEDIA_CONTENT_ID,
@@ -48,9 +49,11 @@ from homeassistant.exceptions import ServiceValidationError
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from custom_components.eversolo import wake_on_lan
+from custom_components.eversolo.media_player import SERVICE_SEND_KEY
 from custom_components.eversolo.const import (
     CD_SOURCE,
     DEFAULT_CD_IMAGE_URL_PATH,
+    DOMAIN,
     SETTING_TAG_CD_AUTO_PLAY,
     WAKE_ON_LAN_PORTS,
 )
@@ -66,6 +69,7 @@ from .helpers import (
     PLAY_CD_MUSIC,
     REMOVE_ALL_PLAY_QUEUE,
     SEARCH_MUSIC,
+    SENDKEY,
     SET_INPUT,
     SET_POWER_OPTION,
     UNIQUE_ID,
@@ -1148,3 +1152,48 @@ async def test_turn_off_sends_the_poweroff_command_and_updates_optimistically(
 
     assert query_of(aioclient_mock, SET_POWER_OPTION) == {"tag": "poweroff"}
     assert hass.states.get(entity_id).state == MediaPlayerState.OFF
+
+
+async def test_send_key_service_sends_the_chosen_key(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """``eversolo.send_key`` goes to sendkey with exactly the key asked for (#41).
+
+    Entity services register under the integration's own domain — the same
+    namespace ``eversolo.tap_panel`` already lives in — targeted at the media
+    player entity.
+    """
+    entity_id = await _player(hass, aioclient_mock, _streaming())
+
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SEND_KEY,
+        {ATTR_ENTITY_ID: entity_id, "key": "Key.Home"},
+        blocking=True,
+    )
+
+    assert calls_to(aioclient_mock, SENDKEY) == 1
+    assert query_of(aioclient_mock, SENDKEY) == {"key": "Key.Home"}
+
+
+async def test_send_key_service_rejects_a_key_outside_the_offered_set(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Anything outside REMOTE_KEYS is refused before a request leaves HA (#41).
+
+    ``Key.Power`` is the pointed choice: the power actions have their own
+    confirmed endpoints, and the service must not grow a second path to them.
+    The schema-level rejection surfaces as voluptuous's own error, not a
+    service validation error — this is the schema, not a handler.
+    """
+    entity_id = await _player(hass, aioclient_mock, _streaming())
+
+    with pytest.raises(vol.Invalid):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SEND_KEY,
+            {ATTR_ENTITY_ID: entity_id, "key": "Key.Power"},
+            blocking=True,
+        )
+
+    assert calls_to(aioclient_mock, SENDKEY) == 0

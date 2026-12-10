@@ -159,6 +159,32 @@ WAKE_ON_LAN_PORTS = (9, 9517)
 # every observed failure with margin.
 WAKE_ON_LAN_RETRY_DELAY = 20
 
+# Remote-control keys the ``send_key`` entity service accepts (#41), through the
+# Zidoo-lineage ``/ZidooControlCenter/RemoteControl/sendkey`` endpoint. Only
+# ``Key.VolumeUp``/``Key.VolumeDown`` are live-verified on the reference unit —
+# they are the volume step methods' own spellings (api.py); the rest follow the
+# same ``Key.*`` namespace the vendor's on-screen remote sends and are accepted
+# here on that basis, for the probe script to confirm live and trim. The device
+# answers HTTP 200 whether or not it knows a key, so an unknown one is a no-op
+# on the unit, not an error — a wrong entry can never do damage this way, which
+# is also why ``Key.Power`` is deliberately absent: the power actions already
+# have their own confirmed endpoints and nothing needs a second path there.
+REMOTE_KEYS = frozenset(
+    {
+        "Key.VolumeUp",  # live-verified: async_volume_up's own endpoint
+        "Key.VolumeDown",  # live-verified: async_volume_down's own endpoint
+        "Key.Mute",
+        "Key.Home",
+        "Key.Back",
+        "Key.OK",
+        "Key.Menu",
+        "Key.Up",
+        "Key.Down",
+        "Key.Left",
+        "Key.Right",
+    }
+)
+
 # Tags in the getSystemSettings tree, which is where the device reports both
 # that a feature exists — its tag is absent on units without the hardware — and,
 # for a ``?switch=`` toggle, whether it is currently on.

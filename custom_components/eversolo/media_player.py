@@ -27,6 +27,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
+import voluptuous as vol
+
 from homeassistant.components.media_player import (
     ATTR_MEDIA_ENQUEUE,
     BrowseMedia,
@@ -41,6 +43,7 @@ from homeassistant.components.media_player import (
     SearchMediaQuery,
 )
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import entity_platform
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -58,6 +61,7 @@ from .const import (
     QUEUE_CONTENT_ALBUM,
     QUEUE_CONTENT_ARTIST,
     QUEUE_CONTENT_TRACK,
+    REMOTE_KEYS,
 )
 from .coordinator import EversoloConfigEntry, EversoloDataUpdateCoordinator
 from .data import EversoloPlayback, EversoloVolume
@@ -120,9 +124,23 @@ class Expected:
     loop_model: int | None = None
 
 
+# Entity service for one remote-control key (#41). The key set is REMOTE_KEYS,
+# and the schema is the gate: anything outside it is a service validation error
+# before any request leaves HA. Power has no key on purpose — see REMOTE_KEYS.
+SERVICE_SEND_KEY = "send_key"
+ATTR_KEY = "key"
+
+
 async def async_setup_entry(hass, entry: EversoloConfigEntry, async_add_devices):
     """Set up the Media Player platform."""
     async_add_devices([EversoloMediaPlayer(entry.runtime_data)])
+
+    platform = entity_platform.async_get_current_platform()
+    platform.async_register_entity_service(
+        SERVICE_SEND_KEY,
+        {vol.Required(ATTR_KEY): vol.In(REMOTE_KEYS)},
+        "async_send_key",
+    )
 
 
 class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
@@ -610,6 +628,19 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
     async def async_volume_down(self) -> None:
         """Volume down Media Player."""
         await self.coordinator.client.async_volume_down()
+
+    async def async_send_key(self, key: str) -> None:
+        """Send one remote-control key to the device (``send_key``, #41).
+
+        Navigation and panel keys reach the front-panel UI whatever input is
+        active; transport keys matter where the unit's own remote makes them
+        matter. Nothing is guessed optimistically here — unlike volume, a key's
+        effect is not modelled well enough to expect — and the next poll reports
+        whatever the device decided. An unknown key is silently ignored by the
+        device itself (HTTP 200 either way), so the worst case is always a no-op;
+        the offered set is REMOTE_KEYS, enforced by the service schema.
+        """
+        await self.coordinator.client.async_send_key(key)
 
     async def async_mute_volume(self, mute: bool) -> None:
         """Send mute command."""

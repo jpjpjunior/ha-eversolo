@@ -188,6 +188,26 @@
                     "description": "Vertical pixel position in the cast video stream (0 is the top edge)."
                 }
             }
+        },
+        "send_key": {
+            "name": "Send key",
+            "description": "Send one remote-control key to the streamer, as the vendor's own on-screen remote does. Navigation and panel keys work whatever input is active.",
+            "fields": {
+                "key": {
+                    "name": "Key",
+                    "description": "The key to send. Volume up/down are verified against a real unit; the rest follow the vendor remote's key namespace — see docs/panel-macros.md before relying on one."
+                }
+            }
+        },
+        "panel_macro": {
+            "name": "Run panel macro",
+            "description": "Run an ordered sequence of panel taps — wait, tap, wait, tap — through one panel-stream session. Every coordinate is checked before anything is sent, so a wrong one aborts the whole sequence.",
+            "fields": {
+                "taps": {
+                    "name": "Taps",
+                    "description": "The tap sequence, in order. Each entry is {x, y, delay_ms}: delay_ms is how long to wait before that tap (0 to tap immediately), so a recipe can absorb the page transition its later taps assume."
+                }
+            }
         }
     }
 }

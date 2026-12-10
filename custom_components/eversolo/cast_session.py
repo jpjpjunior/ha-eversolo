@@ -233,6 +233,23 @@ class CastSession:
             raise CastSessionError("read_packet called outside an open session")
         return await read_packet(self._reader)
 
+    def validate_point(self, x: int, y: int) -> None:
+        """Check one point against the session's live stream bounds (#41).
+
+        Extracted from :meth:`async_tap` so a caller running a *sequence* of
+        writes can validate every point up front — before anything is sent —
+        and fail atomically instead of landing half of it. Raises
+        :class:`CastCoordinateError` when the point lies outside the bounds.
+        """
+        if self._writer is None or self.handshake is None:
+            raise CastSessionError("validate_point called outside an open session")
+        width = self.handshake.video_width
+        height = self.handshake.video_height
+        if not (0 <= x < width and 0 <= y < height):
+            raise CastCoordinateError(
+                f"Tap coordinates ({x}, {y}) are outside the {width}x{height} stream bounds"
+            )
+
     async def async_tap(self, x: int, y: int) -> None:
         """Inject a single finger tap (DOWN then UP) at stream coordinates ``(x, y)`` (#40).
 
@@ -241,14 +258,7 @@ class CastSession:
         stream resolution is honoured automatically. Only ever called as the direct
         result of an explicit user action — never from polling or streaming.
         """
-        if self._writer is None or self.handshake is None:
-            raise CastSessionError("async_tap called outside an open session")
-        width = self.handshake.video_width
-        height = self.handshake.video_height
-        if not (0 <= x < width and 0 <= y < height):
-            raise CastCoordinateError(
-                f"Tap coordinates ({x}, {y}) are outside the {width}x{height} stream bounds"
-            )
+        self.validate_point(x, y)
         try:
             self._writer.write(encode_touch_event(TouchAction.DOWN, x, y))
             self._writer.write(encode_touch_event(TouchAction.UP, x, y))

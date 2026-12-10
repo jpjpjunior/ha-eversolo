@@ -385,6 +385,25 @@ class EversoloApiClient:
             "/ZidooControlCenter/RemoteControl/sendkey?key=Key.VolumeDown"
         )
 
+    async def async_send_key(self, key: str) -> None:
+        """Send one remote-control key to the device (``send_key``, #41).
+
+        The same ``/ZidooControlCenter/RemoteControl/sendkey`` endpoint the
+        volume step methods already use — live-verified there for
+        ``Key.VolumeUp``/``Key.VolumeDown`` — with the rest of the ``Key.*``
+        vocabulary the vendor's on-screen remote sends; :const:`.REMOTE_KEYS`
+        curates what is offered and why. The endpoint answers HTTP 200 with a
+        JSON status body regardless of whether the key is one it knows, so an
+        unknown key is a no-op on the unit and never an error here — this API's
+        habit of lying in both directions again, and the reason the offered set
+        lives in one place for the probe script to confirm live. ``key`` is one
+        of that set, validated by the service schema before it gets here; the
+        quoting is defence in depth, not trust in the caller.
+        """
+        await self._command(
+            f"/ZidooControlCenter/RemoteControl/sendkey?key={quote(key, safe='')}"
+        )
+
     async def async_volume_up(self) -> None:
         """Increases the volume by one step."""
         await self._command(

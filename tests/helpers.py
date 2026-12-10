@@ -84,6 +84,9 @@ GET_FOLDERS = "/ZidooMusicControl/v2/getFolders"
 # ``GET_CD_LIST`` above.
 ADD_LOCAL_SONGS_TO_QUEUE = "/ZidooMusicControl/v2/addLocalSongsToPlayQueue"
 REMOVE_ALL_PLAY_QUEUE = "/ZidooMusicControl/v2/removeAllPlayQueue"
+# The remote-control endpoint the volume steps and ``send_key`` (#41) share —
+# not polled, named so tests can count what was sent to it.
+SENDKEY = "/ZidooControlCenter/RemoteControl/sendkey"
 
 # Every endpoint the coordinator polls, with the capture that answers it.
 DEVICE_ENDPOINTS: dict[str, str] = {

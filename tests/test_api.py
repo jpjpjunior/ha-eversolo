@@ -357,3 +357,36 @@ async def test_stop_cast_session_carries_the_allocated_port(
     _, url, *_ = aioclient_mock.mock_calls[-1]
     assert url.path == path
     assert dict(url.query) == {"mode": "0", "port": "7007"}
+
+
+async def test_send_key_hits_the_remote_control_endpoint(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """``send_key`` rides the volume steps' own endpoint, with the key in the query (#41)."""
+    path = "/ZidooControlCenter/RemoteControl/sendkey"
+    aioclient_mock.get(f"{BASE_URL}{path}", text='{"status":200}')
+
+    await _client(hass).async_send_key("Key.Home")
+
+    _, url, *_ = aioclient_mock.mock_calls[-1]
+    assert url.path == path
+    assert dict(url.query) == {"key": "Key.Home"}
+
+
+async def test_send_key_url_quotes_the_key_value(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A slash-bearing key value stays one query parameter and never reaches the path (#41).
+
+    yarl re-encodes ``%2F`` as ``/`` inside a query string, so the raw wire form is
+    not observable through this seam; what is observable is that the value arrived
+    as a single ``key`` parameter on the sendkey path, not as URL structure.
+    """
+    path = "/ZidooControlCenter/RemoteControl/sendkey"
+    aioclient_mock.get(f"{BASE_URL}{path}", text='{"status":200}')
+
+    await _client(hass).async_send_key("Key.Weird/Name")
+
+    _, url, *_ = aioclient_mock.mock_calls[-1]
+    assert url.path == path
+    assert dict(url.query) == {"key": "Key.Weird/Name"}

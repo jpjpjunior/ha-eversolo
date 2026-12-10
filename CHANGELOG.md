@@ -6,6 +6,12 @@ SemVer contract in `CONTRIBUTING.md`.
 
 ## [Unreleased]
 
+### Added
+
+- The `eversolo.send_key` entity action on the media player: sends one remote-control key (navigation, mute, volume) through the device's own `sendkey` endpoint — the endpoint the volume step commands already use, live-verified for `Key.VolumeUp`/`Key.VolumeDown`. The rest of the offered set follows the vendor remote's `Key.*` namespace and is meant to be confirmed live with `scripts/probe_sendkey.py` before it is relied on; `Key.Power` is deliberately not offered (#41).
+- The `eversolo.panel_macro` entity action on the "Panel view" camera: an ordered sequence of taps, each optionally preceded by a wait, run through one cast session. Every coordinate is validated against the stream's live bounds before anything is sent, so a wrong one aborts the whole sequence with the panel untouched (#41).
+- `docs/panel-macros.md`: how to find panel coordinates, the key table with its verification status, macro recipes, and a dashboard tap-card example (#41).
+
 ## [1.3.1] - 2026-09-01
 
 ### Fixed

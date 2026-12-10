@@ -401,3 +401,52 @@ async def test_session_tap_rejects_coordinates_outside_stream_bounds(
                 await session.async_tap(x, y)
 
     assert fake_writer.written == bytearray()
+
+
+@pytest.mark.parametrize(("x", "y"), [(959, 359), (0, 0)])
+async def test_validate_point_accepts_every_point_inside_the_stream_bounds(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, x: int, y: int
+) -> None:
+    """``validate_point`` is the pre-flight half of ``async_tap`` — same bounds, no writes (#41)."""
+    aioclient_mock.get(f"{BASE_URL}{SETCASTMODE}", json=HANDSHAKE_PAYLOAD)
+    fake_writer = _FakeWriter()
+
+    with patch(
+        "custom_components.eversolo.cast_session.asyncio.open_connection",
+        AsyncMock(return_value=(_reader_with(b""), fake_writer)),
+    ):
+        async with CastSession(_client(hass)) as session:
+            session.validate_point(x, y)  # does not raise
+
+    assert fake_writer.written == bytearray()
+
+
+@pytest.mark.parametrize(("x", "y"), [(-1, 0), (0, -1), (960, 0), (0, 360)])
+async def test_validate_point_rejects_points_outside_the_stream_bounds(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, x: int, y: int
+) -> None:
+    """The same bounds ``async_tap`` enforces, callable before anything is sent (#41)."""
+    aioclient_mock.get(f"{BASE_URL}{SETCASTMODE}", json=HANDSHAKE_PAYLOAD)
+    fake_writer = _FakeWriter()
+
+    with patch(
+        "custom_components.eversolo.cast_session.asyncio.open_connection",
+        AsyncMock(return_value=(_reader_with(b""), fake_writer)),
+    ):
+        async with CastSession(_client(hass)) as session:
+            with pytest.raises(CastCoordinateError):
+                session.validate_point(x, y)
+
+    assert fake_writer.written == bytearray()
+
+
+async def test_validate_point_requires_an_open_session() -> None:
+    """No handshake yet means no bounds to check against (#41).
+
+    The client is never touched before the open-session guard fires, so a bare
+    session built directly — no seam — is the honest fixture for this one.
+    """
+    session = CastSession(client=None)
+
+    with pytest.raises(CastSessionError):
+        session.validate_point(0, 0)

@@ -77,6 +77,27 @@ SERVICE_TAP_PANEL = "tap_panel"
 ATTR_X = "x"
 ATTR_Y = "y"
 
+# Entity service for an ordered panel macro (#41): a sequence of taps, each
+# optionally preceded by a wait, run through ONE cast session. The caps exist
+# to make a runaway automation noticeable, not to police a UI — 25 taps covers
+# every real navigation recipe several times over, and a single wait long
+# enough for any page transition the panel can perform.
+SERVICE_PANEL_MACRO = "panel_macro"
+ATTR_TAPS = "taps"
+ATTR_DELAY_MS = "delay_ms"
+_MACRO_MAX_TAPS = 25
+_MACRO_MAX_DELAY_MS = 5000
+
+_TAP_SCHEMA = vol.Schema(
+    {
+        vol.Required(ATTR_X): vol.All(vol.Coerce(int), vol.Range(min=0)),
+        vol.Required(ATTR_Y): vol.All(vol.Coerce(int), vol.Range(min=0)),
+        vol.Required(ATTR_DELAY_MS, default=0): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=_MACRO_MAX_DELAY_MS)
+        ),
+    }
+)
+
 
 async def async_setup_entry(
     hass, entry: EversoloConfigEntry, async_add_devices
@@ -99,6 +120,18 @@ async def async_setup_entry(
             vol.Required(ATTR_Y): vol.All(vol.Coerce(int), vol.Range(min=0)),
         },
         "async_tap_panel",
+    )
+    platform.async_register_entity_service(
+        SERVICE_PANEL_MACRO,
+        # A plain dict — HA's entity-service machinery converts and marks those
+        # itself; a hand-built vol.Schema here is rejected as a "non entity
+        # service schema". The per-item shape is _TAP_SCHEMA's job.
+        {
+            vol.Required(ATTR_TAPS): vol.All(
+                [_TAP_SCHEMA], vol.Length(min=1, max=_MACRO_MAX_TAPS)
+            )
+        },
+        "async_run_panel_macro",
     )
 
 
@@ -342,4 +375,44 @@ class EversoloPanelCamera(EversoloEntity, Camera):
         ) as exception:
             raise HomeAssistantError(
                 f"Could not tap Eversolo panel at ({x}, {y}): {exception}"
+            ) from exception
+
+    async def async_run_panel_macro(self, taps: list[dict]) -> None:
+        """Play an ordered panel macro: wait, tap, wait, tap — one session (#41).
+
+        One cast session carries the whole sequence (per-tap sessions would
+        multiply the handshake by the tap count), and every coordinate is
+        validated against that session's live stream bounds BEFORE anything is
+        sent: a macro is atomic, so a typo in the middle must not land the
+        first half of it. ``delay_ms`` is the wait *before* each tap — the
+        first entry can wait too, which is how a recipe absorbs the page
+        transition its later taps assume.
+        """
+        # The snapshot budget covers the handshake and connect; the programmed
+        # waits are added on top, plus a second per tap for the socket writes.
+        total_wait_seconds = sum(tap[ATTR_DELAY_MS] for tap in taps) / 1000
+        timeout_seconds = (
+            _SNAPSHOT_TIMEOUT_SECONDS + total_wait_seconds + len(taps) * 1.0
+        )
+        try:
+            async with (
+                asyncio.timeout(timeout_seconds),
+                CastSession(self.coordinator.client) as session,
+            ):
+                for tap in taps:
+                    session.validate_point(tap[ATTR_X], tap[ATTR_Y])
+                for tap in taps:
+                    if delay := tap[ATTR_DELAY_MS]:
+                        await asyncio.sleep(delay / 1000)
+                    await session.async_tap(tap[ATTR_X], tap[ATTR_Y])
+        except CastCoordinateError as exception:
+            raise ServiceValidationError(str(exception)) from exception
+        except (
+            CastSessionError,
+            EversoloApiClientError,
+            TimeoutError,
+            OSError,
+        ) as exception:
+            raise HomeAssistantError(
+                f"Could not run the Eversolo panel macro: {exception}"
             ) from exception

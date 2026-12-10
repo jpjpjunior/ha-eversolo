@@ -39,6 +39,10 @@ unofficial testing on PLAY or T-series (T8/T10) units, see
 - **Interactive Panel Touch Control (`eversolo.tap_panel`):**
   - Added the `eversolo.tap_panel` entity action on the **Panel view** camera to inject real finger taps (`DOWN`/`UP`) directly onto the streamer's front panel over the cast socket.
   - Preserves the strict safety invariant that passive snapshots and live streams never emit touch input — taps are only ever sent in response to an explicit user action.
+- **Remote-Control Keys & Panel Macros (`eversolo.send_key` / `eversolo.panel_macro`):**
+  - Added the `eversolo.send_key` entity action on the media player to send one remote-control key (navigation, mute, volume) through the device's own `sendkey` endpoint — the same endpoint the volume step commands use, live-verified there; the wider `Key.*` set ships as candidates to confirm with `scripts/probe_sendkey.py`, and `Key.Power` is deliberately absent.
+  - Added the `eversolo.panel_macro` entity action on the **Panel view** camera: an ordered tap sequence with per-tap waits, run through one cast session, every coordinate validated before anything is sent so a wrong one aborts the whole sequence.
+  - Documented coordinates, recipes and a dashboard tap card in `docs/panel-macros.md`.
 - **Targeted Settings Refreshes:**
   - Changed post-write confirmation refreshes (`switch`, `select`, `number`, and `media_player` source selection) to re-read **only the affected endpoint** instead of sequentially polling up to 12 settings endpoints on every click, making controls noticeably snappier and reducing HTTP load on the streamer.
 - **Refined Screensaver & Visualization Behavior:**
@@ -104,6 +108,32 @@ target:
 data:
   x: 480
   y: 180
+```
+
+#### `eversolo.panel_macro`
+
+Runs an ordered sequence of panel taps — wait, tap, wait, tap — through one panel-stream session. Each entry is `{x, y, delay_ms}` where `delay_ms` is the wait before that tap (0 to tap immediately), so a recipe can absorb the page transition its later taps assume. Every coordinate is checked before anything is sent: a wrong one aborts the whole sequence with the panel untouched. Coordinates live in the same space as `eversolo.tap_panel`; recipes, coordinate-finding and a dashboard tap card are in `docs/panel-macros.md`.
+
+```yaml
+action: eversolo.panel_macro
+target:
+  entity_id: camera.eversolo_dmp_a10_panel_view
+data:
+  taps:
+    - {x: 480, y: 180, delay_ms: 1000}
+    - {x: 480, y: 240}
+```
+
+#### `eversolo.send_key`
+
+Sends one remote-control key to the streamer, the way the vendor's own on-screen remote does — navigation and panel keys work whatever input is active. `Key.VolumeUp`/`Key.VolumeDown` are verified against a real unit; the rest follow the vendor remote's key namespace — confirm them on your unit with `scripts/probe_sendkey.py` (see `docs/panel-macros.md`) before relying on one. There is deliberately no `Key.Power`: the power actions have their own confirmed endpoints. An unknown key is a silent no-op on the device, never an error.
+
+```yaml
+action: eversolo.send_key
+target:
+  entity_id: media_player.eversolo_dmp_a10
+data:
+  key: Key.Home
 ```
 
 ### Things worth knowing before you wire it into an automation
