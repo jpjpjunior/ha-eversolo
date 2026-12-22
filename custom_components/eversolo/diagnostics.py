@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import Any
 
-from homeassistant.components.diagnostics import async_redact_data
+from homeassistant.components.diagnostics import REDACTED, async_redact_data
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant
 
@@ -28,12 +28,15 @@ TO_REDACT = {
 }
 
 
-async def _async_safe_read(coro: Any) -> Any:
-    """Run an optional diagnostic read, returning an error marker on failure."""
+async def _async_safe_read(coro: Any, host: str) -> Any:
+    """Run an optional diagnostic read, returning a redacted error marker on failure."""
     try:
         return await coro
     except EversoloApiClientError as err:
-        return {"error": str(err)}
+        message = str(err)
+        if host:
+            message = message.replace(host, REDACTED)
+        return {"error": message}
 
 
 async def async_get_config_entry_diagnostics(
@@ -43,9 +46,12 @@ async def async_get_config_entry_diagnostics(
     coordinator = entry.runtime_data
     data = coordinator.data
 
-    raw_model = await _async_safe_read(coordinator.client.async_get_device_model())
+    host = coordinator.client.host
+    raw_model = await _async_safe_read(
+        coordinator.client.async_get_device_model(), host
+    )
     raw_knob = await _async_safe_read(
-        coordinator.client.async_get_knob_setting_option()
+        coordinator.client.async_get_knob_setting_option(), host
     )
 
     payload: dict[str, Any] = {

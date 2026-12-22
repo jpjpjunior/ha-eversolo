@@ -32,6 +32,7 @@ from custom_components.eversolo.camera import (
 )
 from custom_components.eversolo.cast_session import (
     CastCoordinateError,
+    CastHandshake,
     CastPacket,
     CastSessionError,
     PacketFlag,
@@ -66,15 +67,18 @@ class _FakeCastSession:
         aenter_error: Exception | None,
         tap_error: Exception | None = None,
         bounds: tuple[int, int] | None = None,
+        handshake: CastHandshake | None = None,
     ) -> None:
         self._packets = list(packets or [])
         self._aenter_error = aenter_error
         self._tap_error = tap_error
         self._bounds = bounds
+        self.handshake = handshake
         self.entered = False
         self.exited = False
         self.taps: list[tuple[int, int]] = []
         self.validated: list[tuple[int, int]] = []
+        self.packets_read = 0
 
     async def __aenter__(self) -> _FakeCastSession:
         if self._aenter_error is not None:
@@ -89,6 +93,7 @@ class _FakeCastSession:
     async def read_packet(self) -> CastPacket:
         if not self._packets:
             raise CastSessionError("fake cast session ran out of packets")
+        self.packets_read += 1
         return self._packets.pop(0)
 
     async def async_tap(self, x: int, y: int) -> None:
@@ -834,3 +839,76 @@ async def test_panel_macro_rejects_more_taps_than_the_cap(
             {ATTR_ENTITY_ID: entity_id, "taps": [{"x": 1, "y": 1}] * 26},
             blocking=True,
         )
+
+
+async def test_panel_camera_exposes_stream_dimensions_after_handshake(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """``stream_width`` and ``stream_height`` populate once a handshake lands."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+    entity = entity_object(hass, entity_id)
+    assert hass.states.get(entity_id).attributes.get("stream_width") is None
+
+    handshake = CastHandshake(
+        port=7007,
+        ip="192.168.0.60",
+        video_width=960,
+        video_height=360,
+        device_width=1600,
+        device_height=600,
+        is_rotated=False,
+        is_show_menu=True,
+    )
+    session = _FakeCastSession(
+        packets=[
+            CastPacket(
+                type=PacketType.VIDEO,
+                flag=PacketFlag.KEY_FRAME,
+                pts=1,
+                data=CAPTURE_H264,
+            )
+        ],
+        aenter_error=None,
+        handshake=handshake,
+    )
+
+    with patch("custom_components.eversolo.camera.CastSession", lambda client: session):
+        await entity.async_camera_image()
+
+    attrs = hass.states.get(entity_id).attributes
+    assert attrs["stream_width"] == 960
+    assert attrs["stream_height"] == 360
+
+
+async def test_panel_macro_drains_incoming_packets_during_waits(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Incoming video packets are drained while a macro sleeps between taps."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+    session = _FakeCastSession(
+        packets=[
+            CastPacket(type=PacketType.VIDEO, flag=PacketFlag.FRAME, pts=1, data=b"a"),
+            CastPacket(type=PacketType.VIDEO, flag=PacketFlag.FRAME, pts=2, data=b"b"),
+        ],
+        aenter_error=None,
+        bounds=(960, 360),
+    )
+
+    with patch("custom_components.eversolo.camera.CastSession", lambda client: session):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_PANEL_MACRO,
+            {
+                ATTR_ENTITY_ID: entity_id,
+                "taps": [{"x": 100, "y": 100, "delay_ms": 20}],
+            },
+            blocking=True,
+        )
+
+    assert session.packets_read == 2
+    assert session.taps == [(100, 100)]
+    assert session.exited

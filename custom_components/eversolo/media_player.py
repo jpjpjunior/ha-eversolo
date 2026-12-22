@@ -42,10 +42,11 @@ from homeassistant.components.media_player import (
     SearchMedia,
     SearchMediaQuery,
 )
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_platform
 from homeassistant.util import dt as dt_util
 
+from .api import EversoloApiClientError
 from .const import (
     CD_SOURCE,
     DEFAULT_CD_IMAGE_URL_PATH,
@@ -640,7 +641,12 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         device itself (HTTP 200 either way), so the worst case is always a no-op;
         the offered set is REMOTE_KEYS, enforced by the service schema.
         """
-        await self.coordinator.client.async_send_key(key)
+        try:
+            await self.coordinator.client.async_send_key(key)
+        except EversoloApiClientError as exception:
+            raise HomeAssistantError(
+                f"Could not send key {key} to Eversolo: {exception}"
+            ) from exception
 
     async def async_mute_volume(self, mute: bool) -> None:
         """Send mute command."""

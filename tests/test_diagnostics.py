@@ -55,3 +55,4 @@ async def test_diagnostics_handles_failing_raw_probes_gracefully(
 
     assert "error" in diag["raw_probes"]["getModel"]
     assert "error" in diag["raw_probes"]["getKnobSettingOption"]
+    assert HOST not in str(diag)

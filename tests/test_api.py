@@ -11,6 +11,7 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClien
 from custom_components.eversolo.api import (
     EversoloApiClient,
     EversoloApiClientCommunicationError,
+    EversoloApiClientError,
 )
 from custom_components.eversolo.data import (
     EversoloProcessing,
@@ -390,3 +391,44 @@ async def test_send_key_url_quotes_the_key_value(
     _, url, *_ = aioclient_mock.mock_calls[-1]
     assert url.path == path
     assert dict(url.query) == {"key": "Key.Weird/Name"}
+
+
+@pytest.mark.parametrize(
+    "bad_setter",
+    ["@evil.com/set?index=", "//evil.com/set?index=", "http://evil.com/set?index="],
+)
+async def test_write_setting_rejects_non_relative_paths(
+    hass: HomeAssistant, bad_setter: str
+) -> None:
+    """Device-supplied setter URLs must be root-relative paths, never authority redirects."""
+    with pytest.raises(EversoloApiClientError, match="Invalid device API path"):
+        await _client(hass).async_write_setting(bad_setter, 1)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    ["@evil.com/img.png", "//evil.com/img.png", "http://evil.com/img.png"],
+)
+async def test_create_image_url_by_path_rejects_non_relative_paths(
+    hass: HomeAssistant, bad_path: str
+) -> None:
+    """Malformed or redirecting image paths degrade to None instead of redirecting."""
+    assert _client(hass).create_image_url_by_path(bad_path) is None
+
+
+async def test_set_input_and_output_quote_tag_values(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Input/output tags are URL-quoted so special characters stay in the query."""
+    input_path = "/ZidooMusicControl/v2/setInputList"
+    output_path = "/ZidooMusicControl/v2/setOutInputList"
+    aioclient_mock.get(f"{BASE_URL}{input_path}", text='{"status":200}')
+    aioclient_mock.get(f"{BASE_URL}{output_path}", text='{"status":200}')
+
+    await _client(hass).async_set_input(1, "XMOS&evil=1")
+    _, url, *_ = aioclient_mock.mock_calls[-1]
+    assert dict(url.query) == {"tag": "XMOS&evil=1", "index": "1"}
+
+    await _client(hass).async_set_output(2, "XLR&evil=1")
+    _, url, *_ = aioclient_mock.mock_calls[-1]
+    assert dict(url.query) == {"tag": "XLR&evil=1", "index": "2"}

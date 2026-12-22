@@ -45,7 +45,7 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from custom_components.eversolo import wake_on_lan
@@ -1197,3 +1197,22 @@ async def test_send_key_service_rejects_a_key_outside_the_offered_set(
         )
 
     assert calls_to(aioclient_mock, SENDKEY) == 0
+
+
+async def test_send_key_service_fails_legibly_when_device_unreachable(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A comms fault during ``eversolo.send_key`` surfaces as HomeAssistantError."""
+    entity_id = await _player(
+        hass,
+        aioclient_mock,
+        _streaming() | {SENDKEY: {"exc": aiohttp.ClientError("offline")}},
+    )
+
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SEND_KEY,
+            {ATTR_ENTITY_ID: entity_id, "key": "Key.Home"},
+            blocking=True,
+        )

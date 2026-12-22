@@ -19,8 +19,8 @@ automatically. To find a coordinate:
 
 1. Open the **Panel view** camera on a dashboard and take a snapshot, or watch
    the live stream.
-2. Note the stream resolution (the camera card shows it in the entity's
-   attributes when a stream is open).
+2. Note the stream resolution (`stream_width` and `stream_height` in the
+   **Panel view** entity's attributes once a snapshot, stream, or tap has run).
 3. Scale: a button that sits at the middle of the screen on a 960×360 stream is
    roughly `x: 480, y: 180`.
 
@@ -112,7 +112,7 @@ elements:
   - type: state-label   # a whole-surface transparent tap layer
     entity: camera.eversolo_dmp_a10_panel_view
     title: ''
-    style: {top: 55%, left: 50%, width: 100%, height: 90%}
+    style: {top: 55%, left: 50%, width: 100%, height: 90%, color: transparent}
     tap_action:
       action: perform-action
       perform_action: eversolo.tap_panel

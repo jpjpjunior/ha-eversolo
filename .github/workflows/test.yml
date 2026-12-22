@@ -10,6 +10,9 @@ on:
       - "main"
       - "dmp-a10-enhancements"
 
+permissions:
+  contents: read
+
 jobs:
   pytest:
     name: "Pytest"

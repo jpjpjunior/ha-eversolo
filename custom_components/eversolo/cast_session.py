@@ -5,10 +5,9 @@ passive, read-only mechanism the vendor's phone/web apps use for live screen mir
 session and reading frames off it never wakes the panel or shows anything on it, unlike the
 ``getScreenShot`` transport this replaces (RESEARCH.md's 2026-08-30 entry).
 
-This module is the shared client #39 (full-rate live view) and #40 (tap-to-control) both build on.
-It stays strictly read-only — the same socket also accepts 16-byte touch packets and 4-byte key
-packets, but nothing here ever writes to it. A write path is #40's job to add deliberately, not
-something to grow here by accident.
+This module is the shared client #39 (full-rate live view), #40 (tap-to-control) and #41 (panel
+macros) all build on. Passive reading (snapshots and live streams) never writes to the socket;
+touch packets are only ever emitted via :meth:`CastSession.async_tap` from an explicit user action.
 
 Wire protocol, recovered from ``VideoPacket.fromArray`` / ``VideoPacket$Flag`` /
 ``MediaPacket$Type`` (``classes3.dex``, scope: all 10 DEX complete) and verified live against
@@ -36,6 +35,9 @@ from .const import LOGGER
 # Length prefix (4 bytes) + the fixed type/flag/pts header (1+1+8) that precedes the H.264 payload.
 _LENGTH_PREFIX_BYTES = 4
 _PAYLOAD_HEADER_BYTES = 10
+# Upper bound on one framed packet to guard against memory exhaustion on corrupt
+# or hostile length prefixes (4 MiB comfortably clears any H.264 panel keyframe).
+_MAX_PACKET_BYTES = 4 * 1024 * 1024
 # Bound on TCP connect and touch-write drains so a sleeping or unreachable device
 # fails fast instead of waiting out an OS TCP timeout.
 _CONNECT_TIMEOUT_SECONDS = 5.0
@@ -128,8 +130,9 @@ class CastHandshake:
         handshake, and callers only catch the former.
         """
         try:
-            return cls(
-                port=payload["port"],
+            port = payload["port"]
+            handshake = cls(
+                port=port,
                 ip=payload.get("ip") or fallback_host,
                 video_width=payload["videoWidth"],
                 video_height=payload["videoHeight"],
@@ -142,6 +145,15 @@ class CastHandshake:
             raise CastSessionError(
                 f"cast handshake reply is missing {exception}: {payload}"
             ) from exception
+        if (
+            isinstance(port, bool)
+            or not isinstance(port, int)
+            or not (1 <= port <= 65535)
+        ):
+            raise CastSessionError(
+                f"cast handshake reply carried invalid port {port!r}"
+            )
+        return handshake
 
 
 class CastSessionError(EversoloApiClientError):
@@ -159,7 +171,7 @@ async def read_packet(reader: asyncio.StreamReader) -> CastPacket:
         (length,) = struct.unpack(">i", await reader.readexactly(_LENGTH_PREFIX_BYTES))
         # Equal to the header size is a valid, real shape — an ``END`` marker with no H.264
         # payload attached, say — only a length that can't even hold the fixed header is broken.
-        if length < _PAYLOAD_HEADER_BYTES:
+        if length < _PAYLOAD_HEADER_BYTES or length > _MAX_PACKET_BYTES:
             raise CastSessionError(
                 f"cast socket sent an impossible frame length {length}"
             )
@@ -196,15 +208,18 @@ class CastSession:
         """Open the handshake, then connect the socket it allocated."""
         payload = await self._client.async_start_cast_session()
         self.handshake = CastHandshake.from_payload(payload, self._client.host)
+        # Always connect to the configured streamer host rather than trusting an
+        # arbitrary IP returned in the handshake payload (prevents LAN SSRF).
+        target_host = self._client.host
         try:
             async with asyncio.timeout(_CONNECT_TIMEOUT_SECONDS):
                 self._reader, self._writer = await asyncio.open_connection(
-                    self.handshake.ip, self.handshake.port
+                    target_host, self.handshake.port
                 )
         except (OSError, TimeoutError) as exception:
             await self._async_stop_device_session()
             raise CastSessionError(
-                f"could not connect to cast socket {self.handshake.ip}:{self.handshake.port}"
+                f"could not connect to cast socket {target_host}:{self.handshake.port}"
             ) from exception
         return self
 

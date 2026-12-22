@@ -67,6 +67,12 @@ class EversoloApiClient:
 
     def _url(self, path: str) -> str:
         """Build a full URL for a port-9529 API path."""
+        if (
+            not isinstance(path, str)
+            or not path.startswith("/")
+            or path.startswith("//")
+        ):
+            raise EversoloApiClientError(f"Invalid device API path: {path!r}")
         return f"http://{self._host}:{self._port}{path}"
 
     async def _read(self, path: str) -> dict | list[dict]:
@@ -433,7 +439,7 @@ class EversoloApiClient:
     async def async_set_input(self, index: int, tag: str) -> None:
         """Set the input/source."""
         await self._command(
-            f"/ZidooMusicControl/v2/setInputList?tag={tag}&index={index}"
+            f"/ZidooMusicControl/v2/setInputList?tag={quote(tag, safe='')}&index={index}"
         )
 
     async def async_set_loop_mode(self, loop: int) -> None:
@@ -443,7 +449,7 @@ class EversoloApiClient:
     async def async_set_output(self, index: int, tag: str) -> None:
         """Set the output."""
         await self._command(
-            f"/ZidooMusicControl/v2/setOutInputList?tag={tag}&index={index}"
+            f"/ZidooMusicControl/v2/setOutInputList?tag={quote(tag, safe='')}&index={index}"
         )
 
     async def async_get_albums(self, start: int, count: int) -> dict:
@@ -607,8 +613,14 @@ class EversoloApiClient:
             f"&type={image_type}&target=16"
         )
 
-    def create_image_url_by_path(self, path) -> str:
+    def create_image_url_by_path(self, path: str) -> str | None:
         """Create url to fetch album covers when using AirPlay by concatting the path."""
+        if (
+            not isinstance(path, str)
+            or not path.startswith("/")
+            or path.startswith("//")
+        ):
+            return None
         return self._url(path)
 
     def create_image_url_or_none(self, path: str | None) -> str | None:

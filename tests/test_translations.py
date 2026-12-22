@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.typing import UNDEFINED
 from pytest_homeassistant_custom_component.test_util.aiohttp import (
@@ -35,6 +36,7 @@ from custom_components.eversolo import (
     select,
     switch,
 )
+from custom_components.eversolo.const import REMOTE_KEYS
 from custom_components.eversolo.data import EversoloVisualizationMode
 
 from .helpers import prime_device, setup_integration
@@ -215,3 +217,26 @@ async def test_every_entity_name_comes_from_the_translations(
 def test_translation_files_are_utf8_json(path: Path) -> None:
     """Both files parse, so a broken one fails here and not at runtime."""
     assert isinstance(_load(path), dict)
+
+
+def test_services_yaml_matches_remote_keys_and_translations() -> None:
+    """Every service and field in services.yaml is translated, and send_key matches REMOTE_KEYS."""
+    services_yaml = yaml.safe_load(
+        (COMPONENT_DIR / "services.yaml").read_text(encoding="utf-8")
+    )
+    translated_services = _load(STRINGS)["services"]
+
+    assert set(services_yaml) == set(translated_services)
+    for service_name, definition in services_yaml.items():
+        translated = translated_services[service_name]
+        assert translated.get("name")
+        assert translated.get("description")
+        for field_name in definition.get("fields", {}):
+            field_strings = translated.get("fields", {}).get(field_name, {})
+            assert field_strings.get("name")
+            assert field_strings.get("description")
+
+    dropdown_keys = set(
+        services_yaml["send_key"]["fields"]["key"]["selector"]["select"]["options"]
+    )
+    assert dropdown_keys == REMOTE_KEYS

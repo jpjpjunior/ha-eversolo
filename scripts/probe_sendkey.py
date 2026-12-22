@@ -59,6 +59,8 @@ def send_key(host: str, port: int, key: str) -> tuple[int, str]:
             return response.status, response.read().decode(errors="replace").strip()
     except urllib.error.HTTPError as exception:
         return exception.code, exception.read().decode(errors="replace").strip()
+    except (urllib.error.URLError, TimeoutError, OSError) as exception:
+        return 0, f"connection error: {exception}"
 
 
 def main() -> None:
@@ -81,6 +83,8 @@ def main() -> None:
     arguments = parser.parse_args()
 
     keys = [key.strip() for key in arguments.keys.split(",") if key.strip()]
+    if any(key.lower() == "key.power" for key in keys):
+        parser.error("Key.Power is forbidden in probe_sendkey.py")
     print(
         f"Probing {len(keys)} keys on {arguments.host}:{arguments.port} — "
         "watch the front panel after each send.\n"

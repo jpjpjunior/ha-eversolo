@@ -4,8 +4,9 @@ Replaces the shipped ``panel_screenshot`` image entity (formerly ``image.py``), 
 ``getScreenShot`` and, on the physical unit, woke the panel's screen and popped up a brief
 on-screen dialog on every poll (RESEARCH.md's 2026-08-30 entry). This entity instead opens a
 cast-mode session (:mod:`.cast_session`) — the same passive mechanism the phone/web apps use for
-live mirroring — reads until a frame decodes, and serves that as a JPEG. Read-only by construction:
-nothing here ever writes to the cast socket, which also accepts touch and key packets (#40's job).
+live mirroring — reads until a frame decodes, and serves that as a JPEG. Passive viewing (snapshots
+and live streams) never writes to the cast socket; touch packets are only ever emitted from the
+explicit ``tap_panel`` (#40) and ``panel_macro`` (#41) entity actions.
 
 The live-view stream (``handle_async_mjpeg_stream``) builds on the same session and decode step,
 holding one cast session open for the life of a single stream request rather than polling
@@ -20,6 +21,8 @@ disconnect" trivial — :class:`~.cast_session.CastSession` already guarantees t
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+import contextlib
 import time
 
 import av
@@ -34,6 +37,7 @@ from homeassistant.helpers import entity_platform
 from .api import EversoloApiClient, EversoloApiClientError
 from .cast_session import (
     CastCoordinateError,
+    CastHandshake,
     CastSession,
     CastSessionError,
     PacketFlag,
@@ -198,7 +202,27 @@ class _FrameCollector:
         return b"".join(bytes(packet) for packet in self._encoder.encode(frame))
 
 
-async def _async_capture_snapshot(client: EversoloApiClient) -> bytes | None:
+async def _async_drain_packets(session: CastSession) -> None:
+    """Discard incoming stream packets while a macro holds a cast session open.
+
+    ``setcastmode?mode=1`` streams ~40 fps video immediately on connect; without
+    draining reads across multi-second waits, the TCP receive buffer can fill and
+    stall or drop the streamer's cast server mid-macro.
+    """
+    try:
+        while True:
+            packet = await session.read_packet()
+            if packet.flag == PacketFlag.END:
+                return
+    except (CastSessionError, OSError, asyncio.CancelledError):
+        return
+
+
+async def _async_capture_snapshot(
+    client: EversoloApiClient,
+    *,
+    on_handshake: Callable[[CastHandshake], None] | None = None,
+) -> bytes | None:
     """Open a cast session, read until a frame decodes, and return it as JPEG bytes.
 
     Returns ``None`` rather than raising for every failure short of a genuine bug: the device is
@@ -213,6 +237,10 @@ async def _async_capture_snapshot(client: EversoloApiClient) -> bytes | None:
             asyncio.timeout(_SNAPSHOT_TIMEOUT_SECONDS),
             CastSession(client) as session,
         ):
+            if on_handshake is not None and (
+                handshake := getattr(session, "handshake", None)
+            ):
+                on_handshake(handshake)
             for _ in range(_MAX_PACKETS):
                 packet = await session.read_packet()
                 if packet.flag == PacketFlag.END:
@@ -247,6 +275,7 @@ async def _async_stream_live_view(
     response: web.StreamResponse,
     *,
     min_frame_interval: float = 0.0,
+    on_handshake: Callable[[CastHandshake], None] | None = None,
 ) -> None:
     """Feed cast-session video to ``response`` as MJPEG for as long as the request stays open.
 
@@ -274,6 +303,10 @@ async def _async_stream_live_view(
         try:
             async with CastSession(client) as session:
                 attempt = 0
+                if on_handshake is not None and (
+                    handshake := getattr(session, "handshake", None)
+                ):
+                    on_handshake(handshake)
                 collector = _FrameCollector(min_encode_interval=min_frame_interval)
                 while True:
                     try:
@@ -323,12 +356,33 @@ class EversoloPanelCamera(EversoloEntity, Camera):
         EversoloEntity.__init__(self, coordinator)
         Camera.__init__(self)
         self._attr_unique_id = f"{coordinator.config_entry.entry_id}_panel_camera"
+        self._stream_resolution: tuple[int, int] | None = None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, int] | None:
+        """Expose the cast stream's live dimensions once a handshake has landed."""
+        if self._stream_resolution is None:
+            return None
+        width, height = self._stream_resolution
+        return {"stream_width": width, "stream_height": height}
+
+    def _record_handshake(self, handshake: CastHandshake | None) -> None:
+        """Remember the latest stream dimensions for macro coordinate discovery."""
+        if handshake is None:
+            return
+        resolution = (handshake.video_width, handshake.video_height)
+        if resolution != self._stream_resolution:
+            self._stream_resolution = resolution
+            if self.hass is not None:
+                self.async_write_ha_state()
 
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
         """Fetch a fresh snapshot, or ``None`` if the device didn't hand one back."""
-        return await _async_capture_snapshot(self.coordinator.client)
+        return await _async_capture_snapshot(
+            self.coordinator.client, on_handshake=self._record_handshake
+        )
 
     async def handle_async_mjpeg_stream(
         self, request: web.Request
@@ -350,6 +404,7 @@ class EversoloPanelCamera(EversoloEntity, Camera):
             request,
             response,
             min_frame_interval=_LIVE_VIEW_MIN_FRAME_INTERVAL,
+            on_handshake=self._record_handshake,
         )
         return response
 
@@ -364,6 +419,7 @@ class EversoloPanelCamera(EversoloEntity, Camera):
                 asyncio.timeout(_SNAPSHOT_TIMEOUT_SECONDS),
                 CastSession(self.coordinator.client) as session,
             ):
+                self._record_handshake(getattr(session, "handshake", None))
                 await session.async_tap(x, y)
         except CastCoordinateError as exception:
             raise ServiceValidationError(str(exception)) from exception
@@ -399,12 +455,19 @@ class EversoloPanelCamera(EversoloEntity, Camera):
                 asyncio.timeout(timeout_seconds),
                 CastSession(self.coordinator.client) as session,
             ):
+                self._record_handshake(getattr(session, "handshake", None))
                 for tap in taps:
                     session.validate_point(tap[ATTR_X], tap[ATTR_Y])
-                for tap in taps:
-                    if delay := tap[ATTR_DELAY_MS]:
-                        await asyncio.sleep(delay / 1000)
-                    await session.async_tap(tap[ATTR_X], tap[ATTR_Y])
+                drain_task = asyncio.create_task(_async_drain_packets(session))
+                try:
+                    for tap in taps:
+                        if delay := tap[ATTR_DELAY_MS]:
+                            await asyncio.sleep(delay / 1000)
+                        await session.async_tap(tap[ATTR_X], tap[ATTR_Y])
+                finally:
+                    drain_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await drain_task
         except CastCoordinateError as exception:
             raise ServiceValidationError(str(exception)) from exception
         except (

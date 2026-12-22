@@ -30,6 +30,7 @@ from custom_components.eversolo.cast_session import (
     PacketType,
     TouchAction,
     encode_touch_event,
+    _MAX_PACKET_BYTES,
     read_packet,
 )
 
@@ -211,10 +212,10 @@ def test_handshake_raises_cast_session_error_not_key_error_on_a_missing_field() 
 # ------------------------------------------------------------------
 
 
-async def test_session_connects_to_the_handshakes_own_ip_and_port(
+async def test_session_connects_to_the_configured_host_and_allocated_port(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    """Entering the session opens the TCP socket the handshake just allocated."""
+    """TCP connect always targets the configured host, never an arbitrary handshake IP."""
     aioclient_mock.get(f"{BASE_URL}{SETCASTMODE}", json=HANDSHAKE_PAYLOAD)
     fake_writer = _FakeWriter()
 
@@ -226,7 +227,7 @@ async def test_session_connects_to_the_handshakes_own_ip_and_port(
             assert session.handshake is not None
             assert session.handshake.port == 7007
 
-    open_connection.assert_awaited_once_with("192.168.0.63", 7007)
+    open_connection.assert_awaited_once_with(HOST, 7007)
 
 
 async def test_session_tears_down_the_device_side_session_on_the_normal_path(
@@ -450,3 +451,20 @@ async def test_validate_point_requires_an_open_session() -> None:
 
     with pytest.raises(CastSessionError):
         session.validate_point(0, 0)
+
+
+async def test_read_packet_rejects_an_oversized_frame_length() -> None:
+    """A huge frame length prefix fails before allocating gigabytes of memory."""
+    reader = _reader_with(struct.pack(">i", _MAX_PACKET_BYTES + 1))
+
+    with pytest.raises(CastSessionError, match="impossible frame length"):
+        await read_packet(reader)
+
+
+@pytest.mark.parametrize("bad_port", [0, -1, 65536, "7007", True])
+def test_handshake_rejects_invalid_ports(bad_port: object) -> None:
+    """Handshake ports outside 1..65535 (or non-ints) raise CastSessionError."""
+    payload = {**HANDSHAKE_PAYLOAD, "port": bad_port}
+
+    with pytest.raises(CastSessionError, match="invalid port"):
+        CastHandshake.from_payload(payload, fallback_host=HOST)
