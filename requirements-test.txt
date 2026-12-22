@@ -7,6 +7,13 @@
 # matching requirements.txt.
 pytest-homeassistant-custom-component==0.13.356
 
+# Pinned below the 10.x line (10.0.0/10.0.1, released 2026-12-20/21): 10.x
+# moved habluetooth.util.recover_adapter, which pytest-homeassistant-custom-
+# component 0.13.356's mock_bluetooth_adapters fixture patches — on 10.x every
+# test errors at fixture setup, not on assertion (CI "Test" red on 8948d2a).
+# Revisit when bumping pytest-homeassistant-custom-component.
+habluetooth==9.0.0
+
 # Deliberately ahead of deployment (satisfies manifest.json's wakeonlan>=3.1.0
 # floor; coordinator.py imports wake_on_lan.py transitively).
 wakeonlan==4.0.0
