@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import aiohttp
 import av
 import pytest
+import yaml
 import voluptuous as vol
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant
@@ -25,6 +26,9 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from custom_components.eversolo.camera import (
+    _MACRO_MAX_DELAY_MS,
+    _MAX_COORD,
+    _TAP_SCHEMA,
     SERVICE_PANEL_MACRO,
     SERVICE_TAP_PANEL,
     _FrameCollector,
@@ -960,3 +964,43 @@ async def test_panel_macro_rejects_an_absurd_coordinate(
             },
             blocking=True,
         )
+
+
+def test_service_selectors_match_the_code_schema_bounds() -> None:
+    """services.yaml's advertised bounds ARE the code schema's bounds (SA-06).
+
+    The selector is what the UI advertises; the vol schema is what the code
+    enforces. Round #43's audit found the two can drift apart independently —
+    a UI promising 0..300 against a schema accepting 0..4096, or the reverse —
+    so both sides are asserted against the same module constants here, and the
+    macro's per-tap schema is introspected for its bounds rather than trusted
+    to stay wired to them.
+    """
+    services = yaml.safe_load(
+        (
+            Path(__file__).parents[1]
+            / "custom_components"
+            / "eversolo"
+            / "services.yaml"
+        ).read_text(encoding="utf-8")
+    )
+
+    tap_panel = services[SERVICE_TAP_PANEL]["fields"]
+    for field in ("x", "y"):
+        selector = tap_panel[field]["selector"]["number"]
+        assert selector["min"] == 0
+        assert selector["max"] == _MAX_COORD
+
+    # The macro's taps field is deliberately a bare object selector — the
+    # per-tap bounds live in _TAP_SCHEMA alone, so the selector promises
+    # nothing that could drift. Introspect the schema instead.
+    macro = services[SERVICE_PANEL_MACRO]["fields"]
+    # services.yaml's bare "object:" key parses as None — the selector
+    # carries no properties of its own.
+    assert macro["taps"]["selector"] == {"object": None}
+    for marker, validator in _TAP_SCHEMA.schema.items():
+        range_ = next(v for v in validator.validators if isinstance(v, vol.Range))
+        expected_max = (
+            _MACRO_MAX_DELAY_MS if marker.schema == "delay_ms" else _MAX_COORD
+        )
+        assert (range_.min, range_.max) == (0, expected_max)

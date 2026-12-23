@@ -8,6 +8,7 @@ from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from custom_components.eversolo.media_library import (
+    _FETCH_ALL,
     LIBRARY_ALBUMS,
     LIBRARY_ARTISTS,
     LIBRARY_RECENTLY_PLAYED,
@@ -379,3 +380,29 @@ async def test_search_skips_tracks_with_non_numeric_ids(
     children = await async_search_library(entity.coordinator.client, "x")
 
     assert [child.title for child in children] == ["Good"]
+
+
+async def test_an_answer_larger_than_the_cap_is_trimmed(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A device that ignores ``count`` and answers with more is cut back.
+
+    Every branch request asks the device for at most :data:`_FETCH_ALL`
+    entries; the answer is trimmed to the same cap client-side, so a device
+    (or anything interposed on it) that ignores the count cannot flood the
+    media browser with an unbounded tree (roadmap).
+    """
+    oversized = {
+        "array": [
+            {"id": index, "album": f"Album {index}"} for index in range(_FETCH_ALL + 1)
+        ],
+    }
+    player = await _player(
+        hass,
+        aioclient_mock,
+        _library_overrides(**{GET_ALBUMS: oversized}),
+    )
+
+    node = await player.async_browse_media(LIBRARY_ALBUMS)
+
+    assert len(node.children) == _FETCH_ALL

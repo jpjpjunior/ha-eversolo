@@ -56,6 +56,7 @@ from .const import (
     PROCESSING_GATE_CYCLES,
     SCREENSAVER_KEEPALIVE_CYCLES,
     SETTINGS_REFRESH_CYCLES,
+    SETTINGS_SHARD_COUNT,
 )
 from .data import (
     EversoloCapabilities,
@@ -141,6 +142,25 @@ SETTINGS_FETCHERS: dict[
     ),
 }
 
+# The tier is read one shard per due cycle rather than all twelve endpoints in
+# one burst: the device times out under parallel load and every fetcher runs in
+# sequence, so a cycle carrying the whole tier stretches that cycle's tail for
+# every entity on the device. Round-robin over the dict's order spreads the
+# always-on endpoints (the settings tree, the input/output list) evenly across
+# shards. ``SETTINGS_SHARD_INTERVAL = 2`` keeps each key on the same six-cycle
+# sweep as before (three shards, one every second cycle) — the burst shrinks,
+# the staleness does not move. A count that does not divide the sweep window
+# falls back to a single shard, the old whole-tier read.
+_SETTINGS_SHARDS: tuple[tuple[str, ...], ...] = tuple(
+    tuple(
+        key
+        for index, key in enumerate(SETTINGS_FETCHERS)
+        if index % SETTINGS_SHARD_COUNT == shard
+    )
+    for shard in range(SETTINGS_SHARD_COUNT)
+)
+SETTINGS_SHARD_INTERVAL = max(1, SETTINGS_REFRESH_CYCLES // SETTINGS_SHARD_COUNT)
+
 
 class EversoloDataUpdateCoordinator(DataUpdateCoordinator[EversoloData]):
     """Poll the device at two speeds and hand entities one typed snapshot."""
@@ -177,6 +197,11 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[EversoloData]):
         self._settings: dict[str, Any] = {}
         # Starts at the threshold so the first cycle reads the settings tier.
         self._cycles_since_settings = SETTINGS_REFRESH_CYCLES
+        # The first settings read is the whole tier — entities are being set up
+        # from that snapshot and need every setting at once — and every read
+        # after it takes one shard, rotating (roadmap).
+        self._settings_swept = False
+        self._next_settings_shard = 0
         # User preference, not a device reading — see the screensaver switch.
         self._suppress_screensaver = False
         self._cycles_since_screensaver_keepalive = 0
@@ -275,8 +300,18 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[EversoloData]):
         await self._async_maybe_keep_screensaver_awake(data.playback, data.volume)
 
         self._cycles_since_settings += 1
-        if self._cycles_since_settings >= SETTINGS_REFRESH_CYCLES:
-            await self._async_read_settings()
+        if self._cycles_since_settings >= SETTINGS_SHARD_INTERVAL:
+            if self._settings_swept:
+                await self._async_read_settings(
+                    keys=_SETTINGS_SHARDS[self._next_settings_shard]
+                )
+                self._next_settings_shard = (self._next_settings_shard + 1) % len(
+                    _SETTINGS_SHARDS
+                )
+            else:
+                await self._async_read_settings()
+                self._settings_swept = True
+            self._cycles_since_settings = 0
 
         return data.merge(
             settings=self._settings,
@@ -297,6 +332,10 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[EversoloData]):
         instead of waiting up to half a minute for the next settings cycle.
         """
         await self._async_read_settings(keys=keys)
+        if keys is None:
+            # A whole-tier read postpones the tier's next shard the same way a
+            # cycle-tier read does; a targeted one leaves the rotation alone.
+            self._cycles_since_settings = 0
         # Publishing marks the coordinator successful, so skip it while the live
         # tier is down — a settings write must not fake the device back online.
         if self.last_update_success:
@@ -571,6 +610,3 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[EversoloData]):
                     key,
                     exception,
                 )
-
-        if target_keys is None:
-            self._cycles_since_settings = 0

@@ -56,6 +56,18 @@ LIBRARY_ROOT = "library"
 _FETCH_ALL = 5000
 
 
+def _payload_array(payload: dict[str, Any]) -> list[Any]:
+    """Trim the device's answer array to what was actually asked for.
+
+    Every branch request asks for :data:`_FETCH_ALL` entries; a device (or
+    anything interposed between it and HA) that ignores the count and answers
+    with more must not flood the media browser with unbounded nodes
+    (roadmap) — so the reply is cut back to the cap client-side, whatever it
+    claims to have sent.
+    """
+    return (payload.get("array") or [])[:_FETCH_ALL]
+
+
 def _thumbnail_for(client: EversoloApiClient, item_id: int, music_type: int) -> str:
     """Album (``music_type=2``) or track (``music_type=1``) cover URL."""
     return client.create_image_url_by_song_id(item_id, music_type)
@@ -152,7 +164,7 @@ async def async_search_library(
     re-rank away here.
     """
     payload = await client.async_search_music(search_query, start=0, count=_FETCH_ALL)
-    hits = payload.get("array") or []
+    hits = _payload_array(payload)
     nodes: list[BrowseMedia] = []
     for hit in hits:
         if not isinstance(hit, dict) or not isinstance(hit.get("result"), dict):
@@ -184,7 +196,7 @@ async def async_browse_library(
 
     if media_content_type == LIBRARY_ALBUMS:
         payload = await client.async_get_albums(start=0, count=_FETCH_ALL)
-        albums = payload.get("array") or []
+        albums = _payload_array(payload)
         return _directory(
             LIBRARY_ALBUMS,
             "Albums",
@@ -197,7 +209,7 @@ async def async_browse_library(
 
     if media_content_type == LIBRARY_ARTISTS:
         payload = await client.async_get_artists(start=0, count=_FETCH_ALL)
-        artists = payload.get("array") or []
+        artists = _payload_array(payload)
         return _directory(
             LIBRARY_ARTISTS,
             "Artists",
@@ -208,7 +220,7 @@ async def async_browse_library(
         payload = await client.async_get_recently_played_music_list(
             start=0, count=_FETCH_ALL
         )
-        tracks = payload.get("array") or []
+        tracks = _payload_array(payload)
         return _directory(
             LIBRARY_RECENTLY_PLAYED,
             "Recently Played",
@@ -229,7 +241,7 @@ async def async_browse_library(
         payload = await client.async_get_album_musics(
             album_id, start=0, count=_FETCH_ALL
         )
-        tracks = payload.get("array") or []
+        tracks = _payload_array(payload)
         title = next(
             (
                 track.get("album")
@@ -262,7 +274,7 @@ async def async_browse_library(
         payload = await client.async_get_artist_albums(
             artist_id, start=0, count=_FETCH_ALL
         )
-        albums = payload.get("array") or []
+        albums = _payload_array(payload)
         title = next(
             (
                 album.get("artist")

@@ -17,6 +17,16 @@ DEFAULT_PORT = 9529
 LIVE_UPDATE_INTERVAL = 5
 SETTINGS_REFRESH_CYCLES = 6
 
+# The settings tier's endpoints are split across this many shards, one shard
+# read per due cycle: a cycle then waits on a third of the tier instead of all
+# of it — the device times out under parallel load, and twelve sequential
+# reads stretch the whole cycle's tail. One shard every
+# ``SETTINGS_REFRESH_CYCLES // SETTINGS_SHARD_COUNT`` cycles still lands each
+# key on the same six-cycle sweep as before. Must divide
+# SETTINGS_REFRESH_CYCLES; anything else falls back to one shard (the old
+# whole-tier burst) in the coordinator.
+SETTINGS_SHARD_COUNT = 3
+
 # How many live cycles the DSP and EQ gates are waited for before their absence
 # is read as "this unit has neither". Those two alone are carried by
 # ``getState``, so unlike every other capability they can be *omitted* rather

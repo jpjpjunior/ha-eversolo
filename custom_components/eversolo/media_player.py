@@ -23,6 +23,7 @@ Two rules shape the code below:
 
 from __future__ import annotations
 
+from collections.abc import Awaitable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
@@ -604,7 +605,9 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         if not self._playback.can_change_play_status:
             _ignored("play/pause")
             return
-        await self.coordinator.client.async_toggle_play_pause()
+        await self._async_device_command(
+            "toggle play/pause", self.coordinator.client.async_toggle_play_pause()
+        )
         self._expect(state=expected)
 
     async def async_media_next_track(self) -> None:
@@ -612,7 +615,9 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         if not self._playback.can_next:
             _ignored("skip to the next track")
             return
-        await self.coordinator.client.async_next_title()
+        await self._async_device_command(
+            "skip to the next track", self.coordinator.client.async_next_title()
+        )
         # Whatever plays next, it plays from the top.
         self._expect(position=0)
 
@@ -621,8 +626,33 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         if not self._playback.can_previous:
             _ignored("skip to the previous track")
             return
-        await self.coordinator.client.async_previous_title()
+        await self._async_device_command(
+            "skip to the previous track", self.coordinator.client.async_previous_title()
+        )
         self._expect(position=0)
+
+    # ------------------------------------------------------------------
+    # Device commands. Every action that reaches the device goes through one
+    # wrapper, so a comms fault reads the same way no matter which button
+    # produced it.
+    # ------------------------------------------------------------------
+
+    async def _async_device_command(
+        self, description: str, command: Awaitable[None]
+    ) -> None:
+        """Send one device command and wrap comms faults legibly.
+
+        The typed comms errors embed the full URL (host, port, query) —
+        useful in the debug log, not in the UI, where it would leak the
+        device address into every surface that renders the error. The same
+        treatment as ``send_key`` (#43 audit), applied to the whole command
+        surface so no action leaks the URL or shows a raw traceback.
+        """
+        try:
+            await command
+        except EversoloApiClientError as exception:
+            LOGGER.debug("%s failed", description, exc_info=True)
+            raise HomeAssistantError(f"Could not {description}") from exception
 
     async def async_media_seek(self, position: float) -> None:
         """Seek the media to a specific location."""
@@ -630,7 +660,10 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
             _ignored("seek")
             return
         milliseconds = round(position * 1000)
-        await self.coordinator.client.async_seek_time(milliseconds)
+        await self._async_device_command(
+            f"seek to {milliseconds} ms",
+            self.coordinator.client.async_seek_time(milliseconds),
+        )
         self._expect(position=milliseconds)
 
     # ------------------------------------------------------------------
@@ -640,13 +673,19 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
     async def async_set_volume_level(self, volume: float) -> None:
         """Set volume level, range 0..1."""
         scale = self._volume
-        if scale.maximum is None:
+        # A maximum below the minimum is the read-side guard's "unknown range"
+        # (EversoloVolume.level returns None for a non-positive span) — never
+        # write a value computed from it (roadmap).
+        if scale.maximum is None or scale.maximum - scale.minimum <= 0:
             LOGGER.debug("Ignoring volume: the device has not reported its range")
             return
 
         span = scale.maximum - scale.minimum
-        await self.coordinator.client.async_set_volume(
-            round(scale.minimum + volume * span)
+        await self._async_device_command(
+            "set the volume",
+            self.coordinator.client.async_set_volume(
+                round(scale.minimum + volume * span)
+            ),
         )
         self._expect(volume_level=volume)
 
@@ -654,11 +693,15 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         """Volume up the Media Player."""
         # The device owns the step size, so there is nothing to guess here; the
         # next poll brings back where it landed.
-        await self.coordinator.client.async_volume_up()
+        await self._async_device_command(
+            "step the volume up", self.coordinator.client.async_volume_up()
+        )
 
     async def async_volume_down(self) -> None:
         """Volume down Media Player."""
-        await self.coordinator.client.async_volume_down()
+        await self._async_device_command(
+            "step the volume down", self.coordinator.client.async_volume_down()
+        )
 
     async def async_send_key(self, key: str) -> None:
         """Send one remote-control key to the device (``send_key``, #41).
@@ -671,23 +714,18 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         device itself (HTTP 200 either way), so the worst case is always a no-op;
         the offered set is REMOTE_KEYS, enforced by the service schema.
         """
-        try:
-            await self.coordinator.client.async_send_key(key)
-        except EversoloApiClientError as exception:
-            # The typed comms errors embed the full URL (host, port, query) —
-            # useful in the debug log, not in the UI, where it would leak the
-            # device address into every surface that renders the error.
-            LOGGER.debug("send_key(%s) failed", key, exc_info=True)
-            raise HomeAssistantError(
-                f"Could not send key {key} to Eversolo"
-            ) from exception
+        await self._async_device_command(
+            f"send key {key} to Eversolo", self.coordinator.client.async_send_key(key)
+        )
 
     async def async_mute_volume(self, mute: bool) -> None:
         """Send mute command."""
-        if mute:
-            await self.coordinator.client.async_mute()
-        else:
-            await self.coordinator.client.async_unmute()
+        await self._async_device_command(
+            "mute the Eversolo" if mute else "unmute the Eversolo",
+            self.coordinator.client.async_mute()
+            if mute
+            else self.coordinator.client.async_unmute(),
+        )
         self._expect(is_volume_muted=mute)
 
     # ------------------------------------------------------------------
@@ -706,7 +744,9 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
 
     async def async_turn_off(self) -> None:
         """Power the device off — the same command the Power Off button sends."""
-        await self.coordinator.client.async_trigger_power_off()
+        await self._async_device_command(
+            "power the Eversolo off", self.coordinator.client.async_trigger_power_off()
+        )
         self._expect(state=MediaPlayerState.OFF)
 
     # ------------------------------------------------------------------

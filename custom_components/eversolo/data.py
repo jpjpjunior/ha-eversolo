@@ -663,7 +663,6 @@ class EversoloVolume:
     minimum: int = 0
     maximum: int | None = None
     is_muted: bool = False
-    display: str | None = None
     input_tag: str | None = None
     # The device's own icon for whichever input ``input_tag`` names, e.g. a
     # BT/XMOS/EARC glyph. Rides the same ``volumeData`` block, so it moves in
@@ -698,7 +697,6 @@ class EversoloVolume:
             minimum=_as_int(data.get("minVolume")) or 0,
             maximum=_as_int(data.get("maxVolume")),
             is_muted=bool(data.get("isMute", False)),
-            display=data.get("display"),
             input_tag=data.get("intputTag"),
             # Device spells it "intputIcon" (sic), same typo as "intputTag".
             input_icon=data.get("intputIcon"),

@@ -14,14 +14,20 @@ from custom_components.eversolo.const import (
     PROCESSING_GATE_CYCLES,
     SETTINGS_REFRESH_CYCLES,
 )
+from custom_components.eversolo.coordinator import SETTINGS_SHARD_INTERVAL
 from custom_components.eversolo.data import EversoloData
 
 from .helpers import (
+    GET_DAC_FILTER,
+    GET_INPUT_OUTPUT,
     GET_MASTER_CLOCK,
     GET_MODEL,
     GET_POWER_OPTION,
     GET_SCREEN_BRIGHTNESS,
     GET_STATE,
+    GET_SUB_OUTPUT,
+    GET_SYSTEM_SETTINGS,
+    GET_UPSAMPLING,
     advance_cycles as _advance,
     calls_to,
     fixture_json,
@@ -85,25 +91,68 @@ async def test_both_tiers_land_in_runtime_data(
     }
 
 
-async def test_settings_tier_refreshes_every_sixth_cycle(
+async def test_settings_tier_is_sharded_across_the_sweep_window(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
 ) -> None:
-    """The live tier is polled every cycle; the settings tier every sixth."""
+    """The live tier polls every cycle; the settings tier one shard per due cycle.
+
+    The whole tier is read once at setup — entities materialize from a complete
+    snapshot — and after that the twelve endpoints rotate in shards of four, one
+    shard every second cycle. Each key still lands on the same six-cycle sweep
+    as before (three shards × two cycles), so the burst per cycle shrinks
+    without any setting going stale for longer (roadmap).
+    """
+    # The A8 fixture has no knob, so the two knob endpoints never answer. The
+    # settings tree, the input/output list and the power menu also answer the
+    # setup profile read (it derives capabilities from them), so they carry one
+    # extra read each.
+    shard_zero = (GET_DAC_FILTER, GET_SUB_OUTPUT)
+    shard_one = (GET_SCREEN_BRIGHTNESS, GET_UPSAMPLING)
+    shard_two = (GET_POWER_OPTION, GET_MASTER_CLOCK)
+
     prime_device(aioclient_mock)
     await _setup(hass)
 
     assert calls_to(aioclient_mock, GET_STATE) == 1
+    # The tree answers twice at setup — the profile read derives capabilities
+    # from it, then the settings tier reads it for its own state.
+    assert calls_to(aioclient_mock, GET_SYSTEM_SETTINGS) == 2
     assert calls_to(aioclient_mock, GET_SCREEN_BRIGHTNESS) == 1
 
-    await _advance(hass, freezer, SETTINGS_REFRESH_CYCLES - 1)
-
-    assert calls_to(aioclient_mock, GET_STATE) == SETTINGS_REFRESH_CYCLES
+    # One cycle short of the shard interval: still only the setup reads.
+    await _advance(hass, freezer, SETTINGS_SHARD_INTERVAL - 1)
+    assert calls_to(aioclient_mock, GET_STATE) == SETTINGS_SHARD_INTERVAL
     assert calls_to(aioclient_mock, GET_SCREEN_BRIGHTNESS) == 1
 
+    # The shard cycle: shard 0 only — the tree, not the brightness slider.
     await _advance(hass, freezer, 1)
+    assert calls_to(aioclient_mock, GET_STATE) == SETTINGS_SHARD_INTERVAL + 1
+    assert calls_to(aioclient_mock, GET_INPUT_OUTPUT) == 3
+    for path in shard_zero:
+        assert calls_to(aioclient_mock, path) == 2, path
+    assert calls_to(aioclient_mock, GET_SCREEN_BRIGHTNESS) == 1
 
-    assert calls_to(aioclient_mock, GET_STATE) == SETTINGS_REFRESH_CYCLES + 1
+    # Two cycles later: shard 1 — brightness and upsampling, still not the tier.
+    await _advance(hass, freezer, SETTINGS_SHARD_INTERVAL)
     assert calls_to(aioclient_mock, GET_SCREEN_BRIGHTNESS) == 2
+    for path in shard_one[1:]:
+        assert calls_to(aioclient_mock, path) == 2, path
+    assert calls_to(aioclient_mock, GET_POWER_OPTION) == 2
+    assert calls_to(aioclient_mock, GET_MASTER_CLOCK) == 1
+
+    # Two more: shard 2 completes the sweep, six cycles after the setup read.
+    await _advance(hass, freezer, SETTINGS_SHARD_INTERVAL)
+    for path, expected in zip(shard_two, (3, 2)):
+        assert calls_to(aioclient_mock, path) == expected, path
+    assert calls_to(aioclient_mock, GET_STATE) == 2 * SETTINGS_SHARD_INTERVAL + 3
+
+    # The sweep wraps: brightness again two shards later — six cycles after
+    # its previous read, exactly the old whole-tier cadence per key.
+    await _advance(hass, freezer, SETTINGS_SHARD_INTERVAL * 2)
+    assert calls_to(aioclient_mock, GET_SCREEN_BRIGHTNESS) == 3
+    # Seven cycles ran before this last advance of four (two shards): the live
+    # tier never skips a cycle, shard or not.
+    assert calls_to(aioclient_mock, GET_STATE) == 11
 
 
 async def test_capabilities_are_detected_once_and_match_the_a8(

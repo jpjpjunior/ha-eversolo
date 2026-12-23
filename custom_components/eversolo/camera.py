@@ -221,14 +221,22 @@ async def _async_drain_packets(session: CastSession) -> None:
     ``setcastmode?mode=1`` streams ~40 fps video immediately on connect; without
     draining reads across multi-second waits, the TCP receive buffer can fill and
     stall or drop the streamer's cast server mid-macro.
+
+    Only cancellation is silent: that is the macro finishing and cancelling the
+    drain, the expected exit. The device ending the stream or the socket dying
+    leaves the macro reading against a stalled buffer, so both say so at DEBUG —
+    a macro that hangs otherwise leaves nothing in the log (roadmap).
     """
     try:
         while True:
             packet = await session.read_packet()
             if packet.flag == PacketFlag.END:
+                LOGGER.debug("cast stream drain: device ended the stream mid-macro")
                 return
-    except (CastSessionError, OSError, asyncio.CancelledError):
+    except asyncio.CancelledError:
         return
+    except (CastSessionError, OSError) as exception:
+        LOGGER.debug("cast stream drain stopped before it was cancelled: %s", exception)
 
 
 async def _async_capture_snapshot(
@@ -250,10 +258,10 @@ async def _async_capture_snapshot(
             asyncio.timeout(_SNAPSHOT_TIMEOUT_SECONDS),
             CastSession(client) as session,
         ):
-            if on_handshake is not None and (
-                handshake := getattr(session, "handshake", None)
-            ):
-                on_handshake(handshake)
+            if on_handshake is not None:
+                # ``handshake`` is set by ``__aenter__`` and is never None
+                # past it, so no defensive getattr is needed (roadmap).
+                on_handshake(session.handshake)
             for _ in range(_MAX_PACKETS):
                 packet = await session.read_packet()
                 if packet.flag == PacketFlag.END:
@@ -316,10 +324,10 @@ async def _async_stream_live_view(
         try:
             async with CastSession(client) as session:
                 attempt = 0
-                if on_handshake is not None and (
-                    handshake := getattr(session, "handshake", None)
-                ):
-                    on_handshake(handshake)
+                if on_handshake is not None:
+                    # ``handshake`` is set by ``__aenter__`` and is never None
+                    # past it, so no defensive getattr is needed (roadmap).
+                    on_handshake(session.handshake)
                 collector = _FrameCollector(min_encode_interval=min_frame_interval)
                 while True:
                     try:

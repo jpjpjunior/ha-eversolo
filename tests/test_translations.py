@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import json
 import re
+import string
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.config_validation import string_with_no_html
 from homeassistant.helpers.typing import UNDEFINED
 from pytest_homeassistant_custom_component.test_util.aiohttp import (
     AiohttpClientMocker,
@@ -240,3 +242,146 @@ def test_services_yaml_matches_remote_keys_and_translations() -> None:
         services_yaml["send_key"]["fields"]["key"]["selector"]["select"]["options"]
     )
     assert dropdown_keys == REMOTE_KEYS
+
+
+# ------------------------------------------------------------------
+# hassfest's own translation-value rules (home-assistant/core,
+# ``script/hassfest/translations.py``), replicated so the class of failure
+# that shipped in round #41 fails in pytest first instead of in CI.
+#
+# hassfest validates a custom integration's ``strings.json`` AND
+# ``translations/en.json`` against its strings schema. Both files are already
+# asserted identical here, but the *value* rules are what CI caught that
+# pytest did not: on every translation value hassfest forbids
+#   * HTML (``cv.string_with_no_html``),
+#   * a placeholder inside single quotes (``'{x}'``),
+#   * a placeholder that is not a valid Python identifier — round #41's
+#     "{x, y, delay_ms}" in a service field description parses as a field
+#     named ``x, y, delay_ms``, which is not one,
+#   * leading/trailing whitespace, URLs, and combined ``[%key:`` references.
+# And placeholders are forbidden *outright* in entity state values, state
+# attribute names/values and units, because nothing ever fills them there.
+# ------------------------------------------------------------------
+
+# Verbatim from hassfest (RE_PLACEHOLDER_IN_SINGLE_QUOTES, RE_COMBINED_REFERENCE,
+# RE_URL, RE_TRANSLATION_KEY).
+RE_SINGLE_QUOTED_PLACEHOLDER = re.compile(r"'{\w+}'")
+RE_COMBINED_REFERENCE = re.compile(r"(.+\[%)|(%\].+)")
+RE_URL = re.compile(
+    r"(((ftp|ftps|scp|http|https|mqtt|mqtts|socket|socks5):\/\/|www\.)"
+    r"[a-z0-9]+([\-\.]{1}[a-z0-9]+)*\.[a-z]{2,5}(:[0-9]{1,5})?(\/.*)?)",
+    re.IGNORECASE,
+)
+RE_TRANSLATION_KEY = re.compile(r"^(?!.+[_-]{2})(?![_-])[a-z0-9-_]+(?<![_-])$")
+
+
+def _leaf_strings(
+    node: Any, path: tuple[str, ...] = ()
+) -> list[tuple[tuple[str, ...], str]]:
+    """Every string leaf of a strings tree, with the key path that reached it."""
+    if isinstance(node, str):
+        return [(path, node)]
+    if isinstance(node, dict):
+        leaves: list[tuple[tuple[str, ...], str]] = []
+        for key, value in node.items():
+            leaves.extend(_leaf_strings(value, (*path, key)))
+        return leaves
+    # hassfest's schema would reject a non-string leaf; the tests above cover
+    # the structure, so here anything un-string-shaped is simply skipped.
+    return []
+
+
+def _placeholders_forbidden(path: tuple[str, ...]) -> bool:
+    """Whether hassfest bans placeholders at this key path outright.
+
+    Entity *state values*, state attribute names/values and units are filled
+    by the integration's own code, not the frontend, so a ``{placeholder}``
+    there would be shown verbatim. Entity names are exempt — the per-option
+    image names legitimately use ``{option}``.
+    """
+    if path[0] != "entity" or len(path) < 4:
+        return False
+    if path[-1] == "unit_of_measurement":
+        return True
+    if "state_attributes" in path and path[-1] in ("name", "state"):
+        return True
+    # entity.<platform>.<key>.state.<option>
+    return path[3] == "state"
+
+
+def _assert_hassfest_value_rules(path: tuple[str, ...], value: str) -> None:
+    """One translation value under hassfest's ``validate_translation_value``."""
+    where = " → ".join(path)
+    # cv.string_with_no_html raises vol.Invalid on HTML; let it.
+    string_with_no_html(value)
+    assert RE_SINGLE_QUOTED_PLACEHOLDER.search(value) is None, (
+        f"{where}: placeholder inside single quotes"
+    )
+    assert value == value.strip(), f"{where}: leading or trailing whitespace"
+    assert RE_COMBINED_REFERENCE.search(value) is None, (
+        f"{where}: combined translation reference"
+    )
+    assert RE_URL.search(value) is None, f"{where}: URL in a translation value"
+
+    formatter = string.Formatter()
+    for _, field_name, _, _ in formatter.parse(value):
+        if not field_name:
+            continue
+        assert not _placeholders_forbidden(path), (
+            f"{where}: {{placeholder}} is not supported in this value"
+        )
+        assert field_name.isidentifier(), (
+            f"{where}: placeholder {field_name!r} is not a valid identifier "
+            "(hassfest rejects it — round #41's failure class)"
+        )
+
+
+@pytest.mark.parametrize("path", [STRINGS, EN])
+def test_translation_values_pass_hassfest_value_rules(path: Path) -> None:
+    """Every string in both files obeys hassfest's value rules."""
+    for leaf_path, value in _leaf_strings(_load(path)):
+        _assert_hassfest_value_rules(leaf_path, value)
+
+
+def test_the_round_41_placeholder_failure_fails_the_rules() -> None:
+    """The exact string that failed hassfest in round #41 fails here too.
+
+    A literal brace example in a services field description is a placeholder
+    to Python's formatter, and ``x, y, delay_ms`` is not a valid identifier.
+    """
+    offender = (
+        "The tap sequence, in order. Each entry is {x, y, delay_ms}: delay_ms "
+        "is how long to wait before that tap (0 to tap immediately), so a "
+        "recipe can absorb the page transition its later taps assume."
+    )
+    with pytest.raises(AssertionError, match="not a valid identifier"):
+        _assert_hassfest_value_rules(
+            ("services", "panel_macro", "fields", "taps", "description"), offender
+        )
+
+
+def test_translation_keys_match_hassfest_key_rules() -> None:
+    """The keys hassfest validates as translation keys are valid slugs.
+
+    Service names, field names, entity platforms and entity keys all go
+    through ``translation_key_validator`` in hassfest's strings schema:
+    lowercase alphanumerics with single ``-``/``_`` separators.
+    """
+    strings = _load(STRINGS)
+
+    authored_keys = [
+        (platform, key)
+        for platform, entities in strings["entity"].items()
+        for key in entities
+    ] + [
+        (service, field)
+        for service, definition in strings["services"].items()
+        for field in definition.get("fields", {})
+    ]
+
+    offenders = [
+        f"{outer}.{inner}"
+        for outer, inner in authored_keys
+        if not RE_TRANSLATION_KEY.match(inner)
+    ] + [outer for outer, _ in authored_keys if not RE_TRANSLATION_KEY.match(outer)]
+    assert not offenders

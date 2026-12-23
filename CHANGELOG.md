@@ -11,6 +11,22 @@ SemVer contract in `CONTRIBUTING.md`.
 - The `eversolo.send_key` entity action on the media player: sends one remote-control key (navigation, mute, volume) through the device's own `sendkey` endpoint — the endpoint the volume step commands already use, live-verified for `Key.VolumeUp`/`Key.VolumeDown`. The rest of the offered set follows the vendor remote's `Key.*` namespace and is meant to be confirmed live with `scripts/probe_sendkey.py` before it is relied on; `Key.Power` is deliberately not offered (#41).
 - The `eversolo.panel_macro` entity action on the "Panel view" camera: an ordered sequence of taps, each optionally preceded by a wait, run through one cast session. Every coordinate is validated against the stream's live bounds before anything is sent, so a wrong one aborts the whole sequence with the panel untouched (#41).
 - `docs/panel-macros.md`: how to find panel coordinates, the key table with its verification status, macro recipes, and a dashboard tap-card example (#41).
+- The "Panel view" camera's state attributes now report the cast stream's live dimensions (`stream_width`, `stream_height`) once a handshake has landed — the numbers panel-macro and tap coordinates are found against.
+
+### Changed
+
+- The settings tier's twelve endpoints are read one shard (four endpoints) per due polling cycle instead of all twelve in a single burst: the device times out under parallel load and every read runs in sequence, so a whole-tier cycle stretched its tail for every entity on the device. Each key still lands on the same six-cycle sweep as before — the burst per cycle shrinks, the staleness does not (roadmap).
+- The media library trims each branch answer to the 5,000-entry cap it actually asked for, so a device (or anything interposed on the network) that ignores the `count` parameter cannot flood the media browser with an unbounded tree (roadmap).
+
+### Fixed
+
+- Running a `eversolo.panel_macro` could stall or drop the streamer's cast server mid-macro: `setcastmode` streams ~40 fps for as long as the macro holds its session open, and with nothing draining the TCP receive buffer across a multi-second sequence it fills and stalls. The macro's session now discards incoming stream packets while it runs, logging at DEBUG if the stream ends or dies before the macro finishes.
+- Comms faults during volume, seek, mute, transport and power-off commands surfaced as raw integration errors that could carry the device's address into every surface rendering the error. Every media-player action now wraps comms faults the way `send_key` already did — a clean "Could not …" naming the action, with the URL kept to the debug log (roadmap).
+- Volume is never written from an unusable device range: a unit reporting `maxVolume` below `minVolume` already showed an unknown slider level, but a volume-set computed and sent a value from the inverted range anyway. The write is now ignored, matching the read side (roadmap).
+
+### Security
+
+- A dedicated security-review round (#43) hardened every surface the device's own answers flow through. Malformed device-controlled values can no longer inject query parameters into the thumbnail and screensaver-write URLs (ids are coerced before use, unusable ones drop the thumbnail or refuse the write); HTTP redirects are refused outright on the device API rather than followed; cover-art redirect targets from the Cover Art Archive are accepted only over HTTPS; a hostile cast handshake can no longer widen the stream dimensions tap coordinates are validated against; an unknown cast packet type ends the session as a handled error instead of crashing the entity; and malformed library entries are skipped by the media browser instead of raising. Comms-fault logs no longer carry the configured host at WARNING level, and migration logs no longer write the device's MAC at INFO — both stay in DEBUG.
 
 ## [1.3.1] - 2026-09-01
 

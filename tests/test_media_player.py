@@ -36,9 +36,12 @@ from homeassistant.const import (
     ATTR_SUPPORTED_FEATURES,
     SERVICE_MEDIA_NEXT_TRACK,
     SERVICE_MEDIA_PAUSE,
+    SERVICE_MEDIA_PLAY_PAUSE,
     SERVICE_MEDIA_PREVIOUS_TRACK,
     SERVICE_MEDIA_SEEK,
     SERVICE_TURN_OFF,
+    SERVICE_VOLUME_DOWN,
+    SERVICE_VOLUME_UP,
     SERVICE_TURN_ON,
     SERVICE_VOLUME_MUTE,
     SERVICE_VOLUME_SET,
@@ -1281,3 +1284,68 @@ async def test_send_key_error_names_the_key_not_the_url(
             {ATTR_ENTITY_ID: entity_id, "key": "Key.Home"},
             blocking=True,
         )
+
+
+# ------------------------------------------------------------------
+# Roadmap round: the whole command surface wraps comms faults the way
+# send_key already did — a clean HomeAssistantError, never the typed comms
+# error with the device URL baked into it.
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("service", "payload", "endpoint"),
+    [
+        (SERVICE_VOLUME_SET, {ATTR_MEDIA_VOLUME_LEVEL: 0.5}, SET_VOLUME),
+        (SERVICE_VOLUME_UP, {}, SENDKEY),
+        (SERVICE_VOLUME_DOWN, {}, SENDKEY),
+        (SERVICE_VOLUME_MUTE, {ATTR_MEDIA_VOLUME_MUTED: True}, SET_MUTE),
+        (SERVICE_MEDIA_SEEK, {ATTR_MEDIA_SEEK_POSITION: 42}, SEEK_TO),
+        (SERVICE_MEDIA_PLAY_PAUSE, {}, PLAY_OR_PAUSE),
+        (SERVICE_MEDIA_NEXT_TRACK, {}, PLAY_NEXT),
+        (SERVICE_MEDIA_PREVIOUS_TRACK, {}, PLAY_LAST),
+        (SERVICE_TURN_OFF, {}, SET_POWER_OPTION),
+    ],
+)
+async def test_a_comms_fault_on_any_command_reads_the_same_way(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    service: str,
+    payload: dict,
+    endpoint: str,
+) -> None:
+    """Every device command fails legibly, without leaking the device URL.
+
+    The injected comms fault's own message carries the device URL, so a raw
+    propagation would show it verbatim in the service-call error; the wrapped
+    one must not.
+    """
+    entity_id = await _player(
+        hass,
+        aioclient_mock,
+        _streaming() | {endpoint: {"exc": aiohttp.ClientError(f"offline {BASE_URL}")}},
+    )
+
+    with pytest.raises(HomeAssistantError, match="^Could not ") as caught:
+        await _call(hass, service, entity_id, **payload)
+
+    assert BASE_URL not in str(caught.value)
+
+
+async def test_volume_is_never_written_from_a_useless_range(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A device reporting maximum below minimum is 'unknown range' on writes too.
+
+    The read side already reports no level for a non-positive span; the write
+    path used to compute one anyway — a slider drag would land somewhere in
+    the inverted range instead of nowhere (roadmap).
+    """
+    state = fixture_json("getstate_streaming.json")
+    state["volumeData"]["minVolume"] = 60
+    state["volumeData"]["maxVolume"] = 50
+    entity_id = await _player(hass, aioclient_mock, {GET_STATE: {"json": state}})
+
+    await _call(hass, SERVICE_VOLUME_SET, entity_id, **{ATTR_MEDIA_VOLUME_LEVEL: 0.5})
+
+    assert calls_to(aioclient_mock, SET_VOLUME) == 0
