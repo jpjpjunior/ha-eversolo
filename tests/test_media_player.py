@@ -1216,3 +1216,68 @@ async def test_send_key_service_fails_legibly_when_device_unreachable(
             {ATTR_ENTITY_ID: entity_id, "key": "Key.Home"},
             blocking=True,
         )
+
+
+# ------------------------------------------------------------------
+# Audit round (#43): device-controlled art URLs.
+# ------------------------------------------------------------------
+
+
+async def test_device_hosted_absolute_art_is_served_directly(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """An absolute art URL pointing back at the device itself is returned as-is (audit)."""
+    state = fixture_json("getstate_streaming.json")
+    state["everSoloPlayInfo"]["icon"] = f"{BASE_URL}/data/cover.png"
+
+    entity_id = await _player(hass, aioclient_mock, {GET_STATE: {"json": state}})
+
+    assert (
+        entity_object(hass, entity_id).media_image_url == f"{BASE_URL}/data/cover.png"
+    )
+
+
+async def test_art_pointing_somewhere_else_is_never_fetched(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A device-named absolute URL for a *different* host is not HA's fetch target (audit: SSRF)."""
+    state = fixture_json("getstate_streaming.json")
+    state["everSoloPlayInfo"]["icon"] = "http://10.9.9.9/admin/metadata"
+
+    entity_id = await _player(hass, aioclient_mock, {GET_STATE: {"json": state}})
+
+    url = entity_object(hass, entity_id).media_image_url
+    assert url is None or not str(url).startswith("http://10.9.9.9")
+
+
+async def test_art_prefix_lookalikes_are_not_absolute_urls(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """The old ``startswith("http")`` matched ``"httpfoo"``; scheme parsing does not (audit)."""
+    state = fixture_json("getstate_streaming.json")
+    state["everSoloPlayInfo"]["icon"] = "httpfoo/bar.png"
+
+    entity_id = await _player(hass, aioclient_mock, {GET_STATE: {"json": state}})
+
+    assert entity_object(hass, entity_id).media_image_url != "httpfoo/bar.png"
+
+
+async def test_send_key_error_names_the_key_not_the_url(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A comms fault during send_key raises a message without the device URL (audit)."""
+    entity_id = await _player(
+        hass,
+        aioclient_mock,
+        _streaming() | {SENDKEY: {"exc": aiohttp.ClientError("offline")}},
+    )
+
+    with pytest.raises(
+        HomeAssistantError, match="^Could not send key Key.Home to Eversolo$"
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SEND_KEY,
+            {ATTR_ENTITY_ID: entity_id, "key": "Key.Home"},
+            blocking=True,
+        )

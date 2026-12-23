@@ -432,3 +432,55 @@ async def test_set_input_and_output_quote_tag_values(
     await _client(hass).async_set_output(2, "XLR&evil=1")
     _, url, *_ = aioclient_mock.mock_calls[-1]
     assert dict(url.query) == {"tag": "XLR&evil=1", "index": "2"}
+
+
+# ------------------------------------------------------------------
+# Audit round (#43): transport and URL-boundary hardening.
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [301, 302, 307])
+async def test_a_redirect_from_the_device_is_refused_not_followed(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, status: int
+) -> None:
+    """A spoofed device must not send HA's shared session to a second URL (audit).
+
+    The root-relative path validation on ``_url`` constrains only the first
+    hop; anything answering with a redirect is a comms error instead.
+    """
+    aioclient_mock.get(
+        f"{BASE_URL}/ZidooMusicControl/v2/getState",
+        status=status,
+        headers={"Location": "http://10.0.0.1/internal"},
+    )
+
+    with pytest.raises(
+        EversoloApiClientCommunicationError, match="Unexpected redirect"
+    ):
+        await _client(hass).async_read_state()
+
+
+async def test_screensaver_write_rejects_a_non_numeric_index(
+    hass: HomeAssistant,
+) -> None:
+    """The keep-alive index rides device JSON; a hostile string must not inject query params (audit)."""
+    with pytest.raises(EversoloApiClientError, match="Invalid screensaver index"):
+        await _client(hass).async_set_screensaver_time("3&tag=x")
+
+
+@pytest.mark.parametrize("bad_id", [None, "", "1&target=9", "9;x", "abc", {}, []])
+async def test_a_non_numeric_song_id_yields_no_image_url(
+    hass: HomeAssistant, bad_id: object
+) -> None:
+    """Browse ids come off device JSON; a malformed one returns None, not an injectable URL."""
+    assert _client(hass).create_image_url_by_song_id(bad_id, 1) is None
+
+
+async def test_a_numeric_string_song_id_still_builds_the_url(
+    hass: HomeAssistant,
+) -> None:
+    """Numeric strings keep working — the coercion accepts them, as data.py does."""
+    url = _client(hass).create_image_url_by_song_id("123", None)
+    assert url is not None
+    assert "id=123" in url
+    assert "musicType=0" in url

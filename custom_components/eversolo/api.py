@@ -30,6 +30,7 @@ from .data import (
     EversoloProcessing,
     EversoloProfile,
     EversoloVisualization,
+    _as_int,
 )
 
 
@@ -185,7 +186,17 @@ class EversoloApiClient:
         Re-issuing the device's own *current* index is a safe keep-alive: it
         resets the idle-since-last-write clock without changing anything the
         user configured (RESEARCH.md, "Ticket 09").
+
+        ``currentIndex`` rides a device payload (the coordinator re-issues
+        whatever the list reported), so it is coerced here: a malformed or
+        hostile value must not inject query parameters into this write.
         """
+        raw_index = index
+        index = _as_int(index)
+        if index is None:
+            raise EversoloApiClientError(
+                f"Invalid screensaver index: {raw_index!r}",
+            )
         await self._command(
             f"/SystemSettings/displaySettings/setScreensaverTime?index={index}"
         )
@@ -587,7 +598,9 @@ class EversoloApiClient:
     # Image URL helpers.
     # ------------------------------------------------------------------
 
-    def create_image_url_by_song_id(self, song_id, music_type: int | None) -> str:
+    def create_image_url_by_song_id(
+        self, song_id: int, music_type: int | None
+    ) -> str | None:
         """Create url to fetch a track/disc cover when using the internal player.
 
         ``musicType`` and ``type`` are both required — the endpoint 806s
@@ -605,8 +618,15 @@ class EversoloApiClient:
         ``type=1`` (``MusicImageLoader.album()``'s ``TYPE_ALBUM``) instead —
         live-verified against the A8 while chasing #47's browse_media
         thumbnails showing blank for every album.
+
+        The id comes straight off device JSON on the browse paths, so it is
+        coerced here: a malformed value returns ``None`` (no thumbnail) rather
+        than injecting query parameters into a URL HA clients fetch.
         """
-        music_type = 0 if music_type is None else music_type
+        song_id = _as_int(song_id)
+        if song_id is None:
+            return None
+        music_type = _as_int(music_type) or 0
         image_type = 1 if music_type == 2 else 4
         return self._url(
             f"/ZidooMusicControl/v2/getImage?id={song_id}&musicType={music_type}"
@@ -677,7 +697,17 @@ class EversoloApiClient:
                     url=url,
                     headers=headers,
                     json=data,
+                    # The device (or anything spoofing it on the LAN) must not
+                    # send HA's shared session to a second, arbitrary URL: the
+                    # root-relative validation on `_url` constrains only the
+                    # first hop, so redirects are refused outright rather than
+                    # followed. Nothing in this API is reached by redirect.
+                    allow_redirects=False,
                 )
+                if 300 <= response.status < 400:
+                    raise EversoloApiClientCommunicationError(
+                        f"Unexpected redirect ({response.status}) from {url}",
+                    )
                 response.raise_for_status()
                 if parse_json:
                     return await response.json(content_type=None)

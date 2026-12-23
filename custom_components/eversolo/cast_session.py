@@ -131,11 +131,13 @@ class CastHandshake:
         """
         try:
             port = payload["port"]
+            video_width = payload["videoWidth"]
+            video_height = payload["videoHeight"]
             handshake = cls(
                 port=port,
                 ip=payload.get("ip") or fallback_host,
-                video_width=payload["videoWidth"],
-                video_height=payload["videoHeight"],
+                video_width=video_width,
+                video_height=video_height,
                 device_width=payload["deviceWidth"],
                 device_height=payload["deviceHeight"],
                 is_rotated=bool(payload.get("isRotated", False)),
@@ -153,6 +155,22 @@ class CastHandshake:
             raise CastSessionError(
                 f"cast handshake reply carried invalid port {port!r}"
             )
+        for name, dimension in (
+            ("videoWidth", video_width),
+            ("videoHeight", video_height),
+        ):
+            # The dimensions gate tap validation (`validate_point`) and feed
+            # the touch packets, so a hostile or corrupt handshake must not be
+            # able to widen them past anything a panel stream can produce —
+            # and past what a 4-byte big-endian int32 can carry.
+            if (
+                isinstance(dimension, bool)
+                or not isinstance(dimension, int)
+                or not (1 <= dimension <= 16384)
+            ):
+                raise CastSessionError(
+                    f"cast handshake reply carried invalid {name} {dimension!r}"
+                )
         return handshake
 
 
@@ -179,9 +197,19 @@ async def read_packet(reader: asyncio.StreamReader) -> CastPacket:
     except asyncio.IncompleteReadError as exception:
         raise CastSessionError("cast socket closed mid-frame") from exception
 
+    try:
+        packet_type = PacketType(payload[0])
+        packet_flag = PacketFlag(payload[1])
+    except ValueError as exception:
+        # An unknown type or flag is a protocol violation, not a crash: raise
+        # the session error every reader already handles, not a bare ValueError.
+        raise CastSessionError(
+            f"cast socket sent an unknown packet type/flag {payload[0]}/{payload[1]}"
+        ) from exception
+
     return CastPacket(
-        type=PacketType(payload[0]),
-        flag=PacketFlag(payload[1]),
+        type=packet_type,
+        flag=packet_flag,
         pts=int.from_bytes(payload[2:10], "big", signed=True),
         data=payload[_PAYLOAD_HEADER_BYTES:],
     )

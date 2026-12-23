@@ -468,3 +468,46 @@ def test_handshake_rejects_invalid_ports(bad_port: object) -> None:
 
     with pytest.raises(CastSessionError, match="invalid port"):
         CastHandshake.from_payload(payload, fallback_host=HOST)
+
+
+# ------------------------------------------------------------------
+# Audit round (#43): handshake and frame robustness.
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_dim", [0, -1, 16385, "960", True, None])
+def test_handshake_rejects_invalid_video_width(bad_dim: object) -> None:
+    """Stream bounds gate tap validation and touch packets; a hostile value fails loudly (audit)."""
+    payload = {**HANDSHAKE_PAYLOAD, "videoWidth": bad_dim}
+
+    with pytest.raises(CastSessionError, match="invalid videoWidth"):
+        CastHandshake.from_payload(payload, fallback_host=HOST)
+
+
+@pytest.mark.parametrize("bad_dim", [0, 16385, "360", True])
+def test_handshake_rejects_invalid_video_height(bad_dim: object) -> None:
+    """Same admission rule on the height half (audit)."""
+    payload = {**HANDSHAKE_PAYLOAD, "videoHeight": bad_dim}
+
+    with pytest.raises(CastSessionError, match="invalid videoHeight"):
+        CastHandshake.from_payload(payload, fallback_host=HOST)
+
+
+async def test_read_packet_rejects_an_unknown_packet_type() -> None:
+    """An unknown type/flag is a protocol violation, not a bare ValueError (audit).
+
+    Frame shape: [4-byte length=10][type][flag][8-byte pts] — type 9 exists in
+    no PacketType member.
+    """
+    reader = _reader_with(struct.pack(">i", 10) + bytes([9, 0]) + b"\x00" * 8)
+
+    with pytest.raises(CastSessionError, match="unknown packet type/flag"):
+        await read_packet(reader)
+
+
+async def test_read_packet_rejects_an_unknown_packet_flag() -> None:
+    """Same on the flag byte (audit)."""
+    reader = _reader_with(struct.pack(">i", 10) + bytes([1, 7]) + b"\x00" * 8)
+
+    with pytest.raises(CastSessionError, match="unknown packet type/flag"):
+        await read_packet(reader)

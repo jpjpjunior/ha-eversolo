@@ -57,14 +57,16 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if model:
                 title = f"{NAME} {model}"
         except Exception as exception:
+            # The exception class alone: aiohttp error text can carry the
+            # configured host, and WARNING lines persist in HA's log surface.
             LOGGER.warning(
                 "Could not fetch device model during migration, "
-                "using default title: %s",
-                exception,
+                "using default title (%s)",
+                type(exception).__name__,
             )
 
         hass.config_entries.async_update_entry(entry, title=title, version=2)
-        LOGGER.info("Migration to version 2 successful, title set to '%s'", title)
+        LOGGER.debug("Migration to version 2 successful, title set to '%s'", title)
 
     if entry.version == 2:
         # Version 3: identity moves out of entry data. The entry is anchored to
@@ -80,7 +82,8 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             unique_id=unique_id,
             version=3,
         )
-        LOGGER.info("Migration to version 3 successful, unique_id is %s", unique_id)
+        # The unique_id is the device's MAC — device-identifying data, so DEBUG.
+        LOGGER.debug("Migration to version 3 successful, unique_id is %s", unique_id)
 
     return True
 
@@ -101,8 +104,8 @@ async def _async_read_unique_id(hass: HomeAssistant, host: str) -> str | None:
     except EversoloApiClientError as exception:
         LOGGER.warning(
             "Could not read the device identity during migration; "
-            "reconfigure the entry once the device is reachable: %s",
-            exception,
+            "reconfigure the entry once the device is reachable (%s)",
+            type(exception).__name__,
         )
         return None
 

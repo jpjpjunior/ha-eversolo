@@ -26,6 +26,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlparse
 
 import voluptuous as vol
 
@@ -107,6 +108,29 @@ _QUEUE_ACTION_BY_ENQUEUE = {
 def _ignored(action: str) -> None:
     """Note a command the current input will not act on."""
     LOGGER.debug("Ignoring %s: the current input does not support it", action)
+
+
+def _device_art_url(url: str, host: str) -> str | None:
+    """Return ``url`` if it is an absolute URL HA may fetch on the device's say-so.
+
+    The art field is device-controlled (``albumArt``/``icon`` off the state
+    payload). Two admissions, parsed not guessed — the old
+    ``startswith("http")`` also matched ``"httpfoo"``:
+
+    * ``https://`` anywhere: external covers are real device behavior
+      (streaming services echo their CDN art, e.g. Spotify's), TLS protects
+      the content, and the fetch is a credentialess GET rendered as an image.
+    * ``http://`` only back to the configured device host — plaintext must
+      not become a pivot to other machines on the LAN (audit: SSRF).
+
+    Everything else is treated as "no art"; the fallback chain applies.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme == "https":
+        return url
+    if parsed.scheme == "http" and parsed.hostname == host:
+        return url
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,9 +405,15 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         if playback.play_type == PLAY_TYPE_BLUETOOTH:
             return self.coordinator.bluetooth_cover_url
         if playback.art_url:
-            if playback.art_url.startswith("http"):
-                return playback.art_url
-            return client.create_image_url_by_path(playback.art_url)
+            art_url = _device_art_url(playback.art_url, client.host)
+            if art_url is not None:
+                return art_url
+            if playback.art_url.startswith("/"):
+                return client.create_image_url_by_path(playback.art_url)
+            # A device-specified absolute URL that is not this device's own is
+            # not fetched: HA would load it through its image proxy with HA's
+            # own network position (audit: SSRF). Treated as "no art" — the
+            # fallback chain below still applies.
         if (
             playback.is_local_source
             and playback.is_cd
@@ -644,8 +674,12 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         try:
             await self.coordinator.client.async_send_key(key)
         except EversoloApiClientError as exception:
+            # The typed comms errors embed the full URL (host, port, query) —
+            # useful in the debug log, not in the UI, where it would leak the
+            # device address into every surface that renders the error.
+            LOGGER.debug("send_key(%s) failed", key, exc_info=True)
             raise HomeAssistantError(
-                f"Could not send key {key} to Eversolo: {exception}"
+                f"Could not send key {key} to Eversolo"
             ) from exception
 
     async def async_mute_volume(self, mute: bool) -> None:

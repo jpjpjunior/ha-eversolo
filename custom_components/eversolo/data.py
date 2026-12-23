@@ -77,15 +77,22 @@ def _first(*values: Any) -> Any:
 
 
 def _iter_setting_items(node: Any) -> Iterator[Mapping[str, Any]]:
-    """Yield every tagged node anywhere in a getSystemSettings tree."""
-    if isinstance(node, dict):
-        if isinstance(node.get("tag"), str):
-            yield node
-        for value in node.values():
-            yield from _iter_setting_items(value)
-    elif isinstance(node, list):
-        for item in node:
-            yield from _iter_setting_items(item)
+    """Yield every tagged node anywhere in a getSystemSettings tree.
+
+    Walked with an explicit stack rather than recursion: the tree comes off
+    the device, so its depth is not ours to bound — a corrupt (or hostile)
+    reply nested a thousand deep would otherwise raise RecursionError in the
+    hot path every cycle.
+    """
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            if isinstance(current.get("tag"), str):
+                yield current
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
 
 
 def _iter_setting_tags(system_settings: Mapping[str, Any] | None) -> set[str]:
@@ -161,7 +168,7 @@ class EversoloScreenState:
             (
                 item.get("name")
                 for item in (power_option or {}).get("data") or []
-                if item.get("tag") == POWER_TAG_SCREEN
+                if isinstance(item, dict) and item.get("tag") == POWER_TAG_SCREEN
             ),
             None,
         )
@@ -326,9 +333,17 @@ class EversoloPlayback:
         # disc, everything the dispatch below reads from ``music``); the
         # dispatch decides, from ``playType`` alone, which block is audible.
         raw_input_tag = (state.get("volumeData") or {}).get("intputTag")
-        live_input = raw_input_tag.split("-")[0] if raw_input_tag else None
+        # A wrong-typed tag (the device's JSON is not ours to trust) must not
+        # raise AttributeError in the hot path — treated as "not reported".
+        live_input = (
+            raw_input_tag.split("-")[0]
+            if isinstance(raw_input_tag, str) and raw_input_tag
+            else None
+        )
+        extension = music.get("extension")
         if (
-            (music.get("extension") or "").lower() == "cd"
+            isinstance(extension, str)
+            and extension.lower() == "cd"
             and live_input is not None
             and live_input != INPUT_INTERNAL_PLAYER
         ):
@@ -743,6 +758,8 @@ class EversoloInputs:
         inputs = []
 
         for position, item in enumerate(payload.get("inputData") or []):
+            if not isinstance(item, dict):
+                continue
             tag = item.get("tag")
             if not isinstance(tag, str) or not tag:
                 continue
@@ -876,7 +893,10 @@ class EversoloOptionList:
                 tag=item["tag"].replace("/", ""),
             )
             for position, item in enumerate(payload.get("outputData") or [])
-            if isinstance(item.get("tag"), str) and item["tag"] and item.get("enable")
+            if isinstance(item, dict)
+            and isinstance(item.get("tag"), str)
+            and item["tag"]
+            and item.get("enable")
         ]
 
         return cls(

@@ -248,7 +248,12 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[EversoloData]):
         — exists only because that read already succeeded.
         """
         await wake_on_lan.async_wake(
-            self.hass, self.config_entry.data[CONF_HOST], self.device.net_mac
+            self.hass,
+            self.config_entry.data[CONF_HOST],
+            # Normalize the MAC the device reported: the migration path already
+            # anchors identity on format_mac's output, so the wake packet
+            # should use the same, canonical form of it (audit).
+            dr.format_mac(self.device.net_mac),
         )
 
     async def _async_update_data(self) -> EversoloData:

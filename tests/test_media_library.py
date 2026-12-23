@@ -323,3 +323,59 @@ async def test_getfolders_is_never_called(
     await player.async_browse_media(LIBRARY_RECENTLY_PLAYED)
 
     assert calls_to(aioclient_mock, GET_FOLDERS) == 0
+
+
+# ------------------------------------------------------------------
+# Audit round (#43): device-controlled ids in the browse tree.
+# ------------------------------------------------------------------
+
+
+async def test_search_skips_malformed_hits(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A hit that is not a dict, or whose result is not one, is skipped — not a traceback (audit)."""
+    entity = await _player(
+        hass,
+        aioclient_mock,
+        _library_overrides(
+            **{
+                SEARCH_MUSIC: {
+                    "array": [
+                        "junk",
+                        5,
+                        {"result": None},
+                        {"result": "also junk"},
+                        {"result": {"id": 5, "title": "Song"}},
+                    ]
+                }
+            }
+        ),
+    )
+
+    children = await async_search_library(entity.coordinator.client, "x")
+
+    assert [child.title for child in children] == ["Song"]
+
+
+async def test_search_skips_tracks_with_non_numeric_ids(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A non-numeric track id cannot build a safe thumbnail URL — the node is skipped (audit)."""
+    entity = await _player(
+        hass,
+        aioclient_mock,
+        _library_overrides(
+            **{
+                SEARCH_MUSIC: {
+                    "array": [
+                        {"result": {"id": "1&target=9", "title": "Bad"}},
+                        {"result": {"id": 7, "title": "Good"}},
+                    ]
+                }
+            }
+        ),
+    )
+
+    children = await async_search_library(entity.coordinator.client, "x")
+
+    assert [child.title for child in children] == ["Good"]

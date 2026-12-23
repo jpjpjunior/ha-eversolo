@@ -134,7 +134,13 @@ class EversoloMusicBrainzClient:
             raise _LookupUnavailable(f"Unexpected search response shape: {payload!r}")
 
         releases = payload.get("releases") or []
-        return releases[0].get("id") if releases else None
+        first = releases[0] if releases else None
+        if releases and not isinstance(first, dict):
+            # A malformed reply is not a confident "no cover" — leave it
+            # uncached so the next track change retries (audit). An empty
+            # release list is the genuine no-match answer and stays cacheable.
+            raise _LookupUnavailable(f"Unexpected release entry: {first!r}")
+        return first.get("id") if first else None
 
     async def _async_front_cover(self, mbid: str) -> str | None:
         """Follow Cover Art Archive's redirect to the front image, if any.
@@ -165,7 +171,12 @@ class EversoloMusicBrainzClient:
 
         if response.status not in _REDIRECT_STATUSES:
             return None
-        return response.headers.get("Location")
+        location = response.headers.get("Location")
+        # Cover Art Archive redirects within its own HTTPS origins; a Location
+        # without an https:// scheme is not handed to HA frontends (audit).
+        if not isinstance(location, str) or not location.startswith("https://"):
+            return None
+        return location
 
     async def _async_throttle(self) -> None:
         """Hold successive searches to MusicBrainz's own rate-limiting policy."""

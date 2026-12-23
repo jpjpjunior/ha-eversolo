@@ -37,6 +37,7 @@ from homeassistant.components.media_player import (
 )
 
 from .api import EversoloApiClient
+from .data import _as_int
 
 # The two collection nodes themselves ("all albums", "all artists") — not any
 # one album/artist, so neither can borrow ``MediaType.ALBUM``/``ARTIST``.
@@ -60,23 +61,29 @@ def _thumbnail_for(client: EversoloApiClient, item_id: int, music_type: int) -> 
     return client.create_image_url_by_song_id(item_id, music_type)
 
 
-def _album_node(client: EversoloApiClient, album: dict[str, Any]) -> BrowseMedia:
+def _album_node(client: EversoloApiClient, album: dict[str, Any]) -> BrowseMedia | None:
     """One album, browsable into its tracks or playable whole (#48).
 
-    Thumbnail: ``getImage`` works for albums.
+    Thumbnail: ``getImage`` works for albums. An entry whose id is missing or
+    non-numeric is skipped: the id is device-controlled, and an uncoerced one
+    could inject query parameters into the thumbnail URL HA clients fetch
+    (audit) — besides being unplayable through the content-id round-trip.
     """
+    album_id = _as_int(album.get("id"))
+    if album_id is None:
+        return None
     return BrowseMedia(
         media_class=MediaClass.ALBUM,
-        media_content_id=str(album["id"]),
+        media_content_id=str(album_id),
         media_content_type=MediaType.ALBUM,
         title=album.get("name") or "Unknown Album",
         can_play=True,
         can_expand=True,
-        thumbnail=_thumbnail_for(client, album["id"], music_type=2),
+        thumbnail=_thumbnail_for(client, album_id, music_type=2),
     )
 
 
-def _artist_node(artist: dict[str, Any]) -> BrowseMedia:
+def _artist_node(artist: dict[str, Any]) -> BrowseMedia | None:
     """One artist, browsable into their albums.
 
     No thumbnail: ``getImage`` answers 806 ("resource does not exist") for
@@ -84,11 +91,15 @@ def _artist_node(artist: dict[str, Any]) -> BrowseMedia:
     ``getArtistImages`` comes back empty (RESEARCH.md, "Ticket 15") — leave
     the node bare and let HA render its own placeholder rather than
     substituting a generic icon. Playable whole as well as browsable, since
-    #48 wired every artist's id up to ``play_media``.
+    #48 wired every artist's id up to ``play_media``. Non-numeric ids are
+    skipped, same as the album and track nodes (audit).
     """
+    artist_id = _as_int(artist.get("id"))
+    if artist_id is None:
+        return None
     return BrowseMedia(
         media_class=MediaClass.ARTIST,
-        media_content_id=str(artist["id"]),
+        media_content_id=str(artist_id),
         media_content_type=MediaType.ARTIST,
         title=artist.get("name") or "Unknown Artist",
         can_play=True,
@@ -96,16 +107,22 @@ def _artist_node(artist: dict[str, Any]) -> BrowseMedia:
     )
 
 
-def _track_node(client: EversoloApiClient, track: dict[str, Any]) -> BrowseMedia:
-    """One track leaf. Thumbnail: ``getImage`` with the track's own id, musicType=1."""
+def _track_node(client: EversoloApiClient, track: dict[str, Any]) -> BrowseMedia | None:
+    """One track leaf. Thumbnail: ``getImage`` with the track's own id, musicType=1.
+
+    Non-numeric ids are skipped, same as the other nodes (audit).
+    """
+    track_id = _as_int(track.get("id"))
+    if track_id is None:
+        return None
     return BrowseMedia(
         media_class=MediaClass.TRACK,
-        media_content_id=str(track["id"]),
+        media_content_id=str(track_id),
         media_content_type=MediaType.TRACK,
         title=track.get("title") or "Unknown Track",
         can_play=True,
         can_expand=False,
-        thumbnail=_thumbnail_for(client, track["id"], music_type=1),
+        thumbnail=_thumbnail_for(client, track_id, music_type=1),
     )
 
 
@@ -136,7 +153,16 @@ async def async_search_library(
     """
     payload = await client.async_search_music(search_query, start=0, count=_FETCH_ALL)
     hits = payload.get("array") or []
-    return [_track_node(client, hit["result"]) for hit in hits]
+    nodes: list[BrowseMedia] = []
+    for hit in hits:
+        if not isinstance(hit, dict) or not isinstance(hit.get("result"), dict):
+            # A malformed hit is skipped, not a traceback in the media browser
+            # (audit: the payload is device-controlled).
+            continue
+        node = _track_node(client, hit["result"])
+        if node is not None:
+            nodes.append(node)
+    return nodes
 
 
 async def async_browse_library(
@@ -160,14 +186,22 @@ async def async_browse_library(
         payload = await client.async_get_albums(start=0, count=_FETCH_ALL)
         albums = payload.get("array") or []
         return _directory(
-            LIBRARY_ALBUMS, "Albums", [_album_node(client, album) for album in albums]
+            LIBRARY_ALBUMS,
+            "Albums",
+            [
+                node
+                for album in albums
+                if (node := _album_node(client, album)) is not None
+            ],
         )
 
     if media_content_type == LIBRARY_ARTISTS:
         payload = await client.async_get_artists(start=0, count=_FETCH_ALL)
         artists = payload.get("array") or []
         return _directory(
-            LIBRARY_ARTISTS, "Artists", [_artist_node(artist) for artist in artists]
+            LIBRARY_ARTISTS,
+            "Artists",
+            [node for artist in artists if (node := _artist_node(artist)) is not None],
         )
 
     if media_content_type == LIBRARY_RECENTLY_PLAYED:
@@ -178,7 +212,11 @@ async def async_browse_library(
         return _directory(
             LIBRARY_RECENTLY_PLAYED,
             "Recently Played",
-            [_track_node(client, track) for track in tracks],
+            [
+                node
+                for track in tracks
+                if (node := _track_node(client, track)) is not None
+            ],
         )
 
     if media_content_type == MediaType.ALBUM and media_content_id is not None:
@@ -192,7 +230,14 @@ async def async_browse_library(
             album_id, start=0, count=_FETCH_ALL
         )
         tracks = payload.get("array") or []
-        title = tracks[0]["album"] if tracks else "Unknown Album"
+        title = next(
+            (
+                track.get("album")
+                for track in tracks
+                if isinstance(track, dict) and track.get("album")
+            ),
+            "Unknown Album",
+        )
         return BrowseMedia(
             media_class=MediaClass.ALBUM,
             media_content_id=media_content_id,
@@ -200,7 +245,11 @@ async def async_browse_library(
             title=title,
             can_play=True,
             can_expand=True,
-            children=[_track_node(client, track) for track in tracks],
+            children=[
+                node
+                for track in tracks
+                if (node := _track_node(client, track)) is not None
+            ],
         )
 
     if media_content_type == MediaType.ARTIST and media_content_id is not None:
@@ -214,7 +263,14 @@ async def async_browse_library(
             artist_id, start=0, count=_FETCH_ALL
         )
         albums = payload.get("array") or []
-        title = albums[0]["artist"] if albums else "Unknown Artist"
+        title = next(
+            (
+                album.get("artist")
+                for album in albums
+                if isinstance(album, dict) and album.get("artist")
+            ),
+            "Unknown Artist",
+        )
         return BrowseMedia(
             media_class=MediaClass.ARTIST,
             media_content_id=media_content_id,
@@ -222,7 +278,11 @@ async def async_browse_library(
             title=title,
             can_play=True,
             can_expand=True,
-            children=[_album_node(client, album) for album in albums],
+            children=[
+                node
+                for album in albums
+                if (node := _album_node(client, album)) is not None
+            ],
         )
 
     raise BrowseError(f"Media not found: {media_content_type} / {media_content_id}")

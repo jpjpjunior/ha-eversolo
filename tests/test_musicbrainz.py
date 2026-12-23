@@ -210,3 +210,35 @@ async def test_search_requests_are_throttled_to_the_stated_policy(
 
     assert sleeps, "the second back-to-back search never throttled"
     assert sleeps[0] > 0
+
+
+# ------------------------------------------------------------------
+# Audit round (#43): malformed replies never become confident answers.
+# ------------------------------------------------------------------
+
+
+async def test_a_non_dict_release_is_not_a_confident_no_match(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A malformed search reply is unavailable (uncached), not "no cover" (audit)."""
+    aioclient_mock.get(MUSICBRAINZ_SEARCH_URL, json={"releases": ["junk"]})
+
+    cover = await _client(hass).async_lookup_cover("Andy Compton", "Nifanyeje", None)
+
+    assert cover is None
+
+
+async def test_a_non_https_redirect_location_is_not_served(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Cover Art Archive redirects within its own HTTPS origins; anything else is dropped (audit)."""
+    aioclient_mock.get(MUSICBRAINZ_SEARCH_URL, json=_search_ok("mbid-2"))
+    aioclient_mock.get(
+        f"{COVER_ART_ARCHIVE_URL}/mbid-2/front-500",
+        status=307,
+        headers={"Location": "http://coverartarchive.org/release/mbid-2/1.jpg"},
+    )
+
+    cover = await _client(hass).async_lookup_cover("Andy Compton", "Nifanyeje", None)
+
+    assert cover is None

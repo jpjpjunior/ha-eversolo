@@ -912,3 +912,51 @@ async def test_panel_macro_drains_incoming_packets_during_waits(
     assert session.packets_read == 2
     assert session.taps == [(100, 100)]
     assert session.exited
+
+
+# ------------------------------------------------------------------
+# Audit round (#43): schema-level coordinate bounds.
+# ------------------------------------------------------------------
+
+
+async def test_tap_panel_rejects_an_absurd_coordinate(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """The schema max keeps absurd coordinates from ever reaching the device (audit)."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+
+    with (
+        _patched_cast_session(),
+        pytest.raises(vol.Invalid),
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_TAP_PANEL,
+            {ATTR_ENTITY_ID: entity_id, "x": 100000, "y": 5},
+            blocking=True,
+        )
+
+
+async def test_panel_macro_rejects_an_absurd_coordinate(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Same schema bound on the macro path (audit)."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+
+    with (
+        _patched_cast_session(),
+        pytest.raises(vol.Invalid),
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_PANEL_MACRO,
+            {
+                ATTR_ENTITY_ID: entity_id,
+                "taps": [{"x": 100000, "y": 5, "delay_ms": 0}],
+            },
+            blocking=True,
+        )

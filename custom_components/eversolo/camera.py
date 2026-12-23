@@ -80,6 +80,11 @@ _LIVE_VIEW_MIN_FRAME_INTERVAL = 1.0 / _LIVE_VIEW_MAX_FPS
 SERVICE_TAP_PANEL = "tap_panel"
 ATTR_X = "x"
 ATTR_Y = "y"
+# Schema-level upper bound on coordinates, matching the selector's advisory
+# max. Runtime validation against the live stream bounds stays the real gate
+# (validate_point); this only keeps an absurd script value from ever reaching
+# it, and bounds what a hostile handshake could widen (audit).
+_MAX_COORD = 4096
 
 # Entity service for an ordered panel macro (#41): a sequence of taps, each
 # optionally preceded by a wait, run through ONE cast session. The caps exist
@@ -94,8 +99,12 @@ _MACRO_MAX_DELAY_MS = 5000
 
 _TAP_SCHEMA = vol.Schema(
     {
-        vol.Required(ATTR_X): vol.All(vol.Coerce(int), vol.Range(min=0)),
-        vol.Required(ATTR_Y): vol.All(vol.Coerce(int), vol.Range(min=0)),
+        vol.Required(ATTR_X): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=_MAX_COORD)
+        ),
+        vol.Required(ATTR_Y): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=_MAX_COORD)
+        ),
         vol.Required(ATTR_DELAY_MS, default=0): vol.All(
             vol.Coerce(int), vol.Range(min=0, max=_MACRO_MAX_DELAY_MS)
         ),
@@ -120,8 +129,12 @@ async def async_setup_entry(
     platform.async_register_entity_service(
         SERVICE_TAP_PANEL,
         {
-            vol.Required(ATTR_X): vol.All(vol.Coerce(int), vol.Range(min=0)),
-            vol.Required(ATTR_Y): vol.All(vol.Coerce(int), vol.Range(min=0)),
+            vol.Required(ATTR_X): vol.All(
+                vol.Coerce(int), vol.Range(min=0, max=_MAX_COORD)
+            ),
+            vol.Required(ATTR_Y): vol.All(
+                vol.Coerce(int), vol.Range(min=0, max=_MAX_COORD)
+            ),
         },
         "async_tap_panel",
     )
@@ -429,8 +442,11 @@ class EversoloPanelCamera(EversoloEntity, Camera):
             TimeoutError,
             OSError,
         ) as exception:
+            # The typed errors embed the full device URL; keep the detail in
+            # the debug log instead of surfacing it through the UI (audit).
+            LOGGER.debug("tap_panel(%s, %s) failed", x, y, exc_info=True)
             raise HomeAssistantError(
-                f"Could not tap Eversolo panel at ({x}, {y}): {exception}"
+                f"Could not tap Eversolo panel at ({x}, {y})"
             ) from exception
 
     async def async_run_panel_macro(self, taps: list[dict]) -> None:
@@ -476,6 +492,7 @@ class EversoloPanelCamera(EversoloEntity, Camera):
             TimeoutError,
             OSError,
         ) as exception:
+            LOGGER.debug("panel_macro failed", exc_info=True)
             raise HomeAssistantError(
-                f"Could not run the Eversolo panel macro: {exception}"
+                "Could not run the Eversolo panel macro"
             ) from exception
