@@ -6,7 +6,7 @@ SemVer contract in `CONTRIBUTING.md`.
 
 ## [Unreleased]
 
-## [1.4.0] - 2026-012-27
+## [1.4.0] - 2026-12-27
 
 ### Added
 
