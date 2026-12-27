@@ -6,6 +6,8 @@ SemVer contract in `CONTRIBUTING.md`.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-27
+
 ### Added
 
 - The `eversolo.send_key` entity action on the media player: sends one remote-control key (navigation, mute, volume) through the device's own `sendkey` endpoint — the endpoint the volume step commands already use, live-verified for `Key.VolumeUp`/`Key.VolumeDown`. The rest of the offered set follows the vendor remote's `Key.*` namespace and is meant to be confirmed live with `scripts/probe_sendkey.py` before it is relied on; `Key.Power` is deliberately not offered (#41).
