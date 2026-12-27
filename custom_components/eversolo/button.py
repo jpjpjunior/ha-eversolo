@@ -41,6 +41,11 @@ class EversoloButtonDescription(ButtonEntityDescription):
 
     is_supported: Callable[[EversoloCapabilities], bool]
     press: Callable[[EversoloDataUpdateCoordinator], Awaitable[None]]
+    # True for the one action that exists *for* the unit's silence: HA will
+    # not dispatch a press to an unavailable entity, so the Power On button
+    # would decorate exactly the state it was built for. Actions that need
+    # the unit's HTTP server up keep the default honest unavailability.
+    available_while_off: bool = False
 
 
 ENTITY_DESCRIPTIONS: tuple[EversoloButtonDescription, ...] = (
@@ -66,6 +71,7 @@ ENTITY_DESCRIPTIONS: tuple[EversoloButtonDescription, ...] = (
         icon="mdi:power-on",
         entity_category=EntityCategory.CONFIG,
         is_supported=lambda capabilities: capabilities.has_power_on,
+        available_while_off=True,
         # Wake-on-LAN, not a device command — the unit cannot answer an HTTP
         # request while off, which is the one state this button is for.
         press=lambda coordinator: coordinator.async_wake(),
@@ -104,6 +110,23 @@ class EversoloButton(EversoloEntity, ButtonEntity):
         self._attr_unique_id = (
             f"{coordinator.config_entry.entry_id}_{entity_description.key}"
         )
+
+    @property
+    def available(self) -> bool:
+        """Available while the device answers — or, for Power On, always.
+
+        A ``power_on`` button only ever exists because the capability gate
+        saw ``has_power_on`` latch, and capabilities are never unpublished —
+        so its existence is itself the proof the unit accepts a magic packet,
+        and a magic packet is exactly what the silent state needs. Keeping it
+        available through that silence is what ``available_while_off`` buys;
+        reboot and power off, whose commands need the unit's HTTP server up,
+        inherit the plain ``last_update_success`` rule and go unavailable
+        with it.
+        """
+        if self.entity_description.available_while_off:
+            return True
+        return super().available
 
     async def async_press(self) -> None:
         """Send the action this button stands for."""

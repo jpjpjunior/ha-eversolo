@@ -264,8 +264,25 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         is a deliberate reversal, for a unit that can actually be woken, of
         the plain live-tier-outage-is-unavailable rule the original power
         design chose.
+
+        The third clause covers the setup-time cousin of the same problem: a
+        unit that was already off when Home Assistant started has not answered
+        the profile read, so no capability has latched and ``_can_wake`` above
+        cannot vouch for it. Calling that silence "unavailable" was the wrong
+        reading — the config flow proved a unit lives at this host, and the
+        state it goes into the moment its user walks away is off, not
+        unavailable. **Accepted cost, again**: a host that has genuinely gone
+        away (device retired, IP moved out of scope) now reads as off rather
+        than unavailable until the entry is removed; honest unavailability
+        would cost every real "it is just off" morning its correct display.
+        Wake controls stay gated on the profile read, so nothing is offered
+        to a unit we have never heard say it accepts them.
         """
-        return self.coordinator.last_update_success or self._can_wake
+        return (
+            self.coordinator.last_update_success
+            or self._can_wake
+            or not self.coordinator.device_answered
+        )
 
     @property
     def supported_features(self) -> MediaPlayerEntityFeature:
@@ -319,9 +336,11 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
 
         This is only ever reached while ``available`` — HA substitutes
         "unavailable" itself otherwise — so a live-tier outage that gets here
-        at all is exactly the boot-capable case ``available`` carves out, and
-        reads as off rather than falling through to a guess built from data
-        that stopped being current the moment the device went quiet.
+        at all is one of the two cases ``available`` carves out: a boot-capable
+        unit that has gone quiet, or a unit that has never answered since Home
+        Assistant started. Both read as off rather than falling through to a
+        guess built from data that stopped being current the moment the device
+        went quiet.
         """
         if not self.coordinator.last_update_success:
             return MediaPlayerState.OFF

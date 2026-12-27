@@ -503,6 +503,35 @@ async def test_a_player_that_cannot_be_woken_still_goes_unavailable(
     assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
 
 
+async def test_a_unit_silent_since_setup_reads_off_rather_than_unavailable(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A unit that was already off when Home Assistant started is off, not gone.
+
+    Nothing has latched yet — no profile read, so no capabilities, so the
+    boot-capable carve-out above cannot vouch for this unit — and the first
+    refresh failed outright. Reading that silence as "unavailable" told the
+    user their player had vanished, when the state its user left it in is
+    off. The config flow proved a unit lives at this host; the wake controls
+    stay gated on the profile read, so nothing is offered to a unit that has
+    never said it accepts them.
+    """
+    prime_device(aioclient_mock, {GET_STATE: {"exc": aiohttp.ClientError("offline")}})
+    entry = await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_media_player")
+
+    assert hass.states.get(entity_id).state != STATE_UNAVAILABLE
+    assert hass.states.get(entity_id).state == MediaPlayerState.OFF
+
+    # It stays off for as long as the silence lasts — not unavailable.
+    aioclient_mock.clear_requests()
+    prime_device(aioclient_mock, {GET_STATE: {"exc": aiohttp.ClientError("offline")}})
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    assert hass.states.get(entity_id).state == MediaPlayerState.OFF
+
+
 async def test_source_list_is_the_hardware_inputs_plus_the_synthetic_cd(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:

@@ -229,6 +229,21 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[EversoloData]):
         return EversoloDevice()
 
     @property
+    def device_answered(self) -> bool:
+        """Whether the profile read has ever landed since the entry loaded.
+
+        ``device`` always has an answer to give — an empty one until the unit
+        speaks up — so it cannot itself say "we have never heard from this
+        unit". The distinction is an availability question, not an identity
+        one: an entry whose unit has stayed silent since Home Assistant
+        started knows nothing about the unit's power buttons yet, and the
+        media player has to decide what to *display* for that silence. Once
+        the profile has landed it is never unpublished, so this only ever
+        flips in one direction.
+        """
+        return self._device is not None
+
+    @property
     def bluetooth_cover_url(self) -> str | None:
         """The cover MusicBrainz found for the live Bluetooth track, if any.
 
