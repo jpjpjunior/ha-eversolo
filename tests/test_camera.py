@@ -18,18 +18,25 @@ from unittest.mock import AsyncMock, Mock, patch
 import aiohttp
 import av
 import pytest
+import yaml
+import voluptuous as vol
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from custom_components.eversolo.camera import (
+    _MACRO_MAX_DELAY_MS,
+    _MAX_COORD,
+    _TAP_SCHEMA,
+    SERVICE_PANEL_MACRO,
     SERVICE_TAP_PANEL,
     _FrameCollector,
     _async_stream_live_view,
 )
 from custom_components.eversolo.cast_session import (
     CastCoordinateError,
+    CastHandshake,
     CastPacket,
     CastSessionError,
     PacketFlag,
@@ -63,13 +70,19 @@ class _FakeCastSession:
         packets: list[CastPacket] | None,
         aenter_error: Exception | None,
         tap_error: Exception | None = None,
+        bounds: tuple[int, int] | None = None,
+        handshake: CastHandshake | None = None,
     ) -> None:
         self._packets = list(packets or [])
         self._aenter_error = aenter_error
         self._tap_error = tap_error
+        self._bounds = bounds
+        self.handshake = handshake
         self.entered = False
         self.exited = False
         self.taps: list[tuple[int, int]] = []
+        self.validated: list[tuple[int, int]] = []
+        self.packets_read = 0
 
     async def __aenter__(self) -> _FakeCastSession:
         if self._aenter_error is not None:
@@ -84,6 +97,7 @@ class _FakeCastSession:
     async def read_packet(self) -> CastPacket:
         if not self._packets:
             raise CastSessionError("fake cast session ran out of packets")
+        self.packets_read += 1
         return self._packets.pop(0)
 
     async def async_tap(self, x: int, y: int) -> None:
@@ -91,6 +105,24 @@ class _FakeCastSession:
         if self._tap_error is not None:
             raise self._tap_error
         self.taps.append((x, y))
+
+    def validate_point(self, x: int, y: int) -> None:
+        """Record a validation; raise outside the fake's bounds or on tap_error.
+
+        With ``bounds`` set this mirrors the real ``CastSession.validate_point``'s
+        stream-bounds check, so a macro test can prove a sequence is refused
+        atomically; without it every point passes, like today's tap tests need.
+        """
+        self.validated.append((x, y))
+        if self._bounds is not None:
+            width, height = self._bounds
+            if not (0 <= x < width and 0 <= y < height):
+                raise CastCoordinateError(
+                    f"Tap coordinates ({x}, {y}) are outside the "
+                    f"{width}x{height} stream bounds"
+                )
+        if self._tap_error is not None:
+            raise self._tap_error
 
 
 def _patched_cast_session(
@@ -704,3 +736,271 @@ async def test_tap_panel_service_fails_legibly_when_device_unreachable(
             {ATTR_ENTITY_ID: entity_id, "x": 100, "y": 100},
             blocking=True,
         )
+
+
+async def test_panel_macro_service_runs_taps_in_order_over_one_session(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A macro waits, taps, waits, taps — through ONE session, opened and torn down once."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+    session = _FakeCastSession(packets=None, aenter_error=None, bounds=(960, 360))
+
+    with (
+        patch("custom_components.eversolo.camera.CastSession", lambda client: session),
+        patch(
+            "custom_components.eversolo.camera.asyncio.sleep", AsyncMock()
+        ) as sleep_mock,
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_PANEL_MACRO,
+            {
+                ATTR_ENTITY_ID: entity_id,
+                "taps": [
+                    {"x": 480, "y": 180, "delay_ms": 1000},
+                    {"x": 480, "y": 240},
+                ],
+            },
+            blocking=True,
+        )
+
+    assert session.entered and session.exited
+    assert session.validated == [(480, 180), (480, 240)]
+    assert session.taps == [(480, 180), (480, 240)]
+    waits = [call.args[0] for call in sleep_mock.await_args_list]
+    assert waits == [1.0]
+
+
+async def test_panel_macro_validates_every_tap_before_sending_any(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A bad coordinate anywhere aborts the sequence with nothing sent — a macro is atomic."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+    session = _FakeCastSession(packets=None, aenter_error=None, bounds=(960, 360))
+
+    with (
+        patch("custom_components.eversolo.camera.CastSession", lambda client: session),
+        pytest.raises(ServiceValidationError),
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_PANEL_MACRO,
+            {
+                ATTR_ENTITY_ID: entity_id,
+                "taps": [
+                    {"x": 100, "y": 100},
+                    {"x": 2000, "y": 200},
+                ],
+            },
+            blocking=True,
+        )
+
+    # Both taps were checked — the failure is the second one — and neither landed.
+    assert session.validated == [(100, 100), (2000, 200)]
+    assert session.taps == []
+    assert session.exited
+
+
+async def test_panel_macro_fails_legibly_when_device_unreachable(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """An offline or unreachable streamer raises HomeAssistantError, like a single tap."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+
+    with (
+        _patched_cast_session(aenter_error=CastSessionError("offline")),
+        pytest.raises(HomeAssistantError),
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_PANEL_MACRO,
+            {ATTR_ENTITY_ID: entity_id, "taps": [{"x": 100, "y": 100}]},
+            blocking=True,
+        )
+
+
+async def test_panel_macro_rejects_more_taps_than_the_cap(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """The sequence-length cap is a schema check — refused before any session opens."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+
+    with (
+        _patched_cast_session(),
+        pytest.raises(vol.Invalid),
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_PANEL_MACRO,
+            {ATTR_ENTITY_ID: entity_id, "taps": [{"x": 1, "y": 1}] * 26},
+            blocking=True,
+        )
+
+
+async def test_panel_camera_exposes_stream_dimensions_after_handshake(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """``stream_width`` and ``stream_height`` populate once a handshake lands."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+    entity = entity_object(hass, entity_id)
+    assert hass.states.get(entity_id).attributes.get("stream_width") is None
+
+    handshake = CastHandshake(
+        port=7007,
+        ip="192.168.0.60",
+        video_width=960,
+        video_height=360,
+        device_width=1600,
+        device_height=600,
+        is_rotated=False,
+        is_show_menu=True,
+    )
+    session = _FakeCastSession(
+        packets=[
+            CastPacket(
+                type=PacketType.VIDEO,
+                flag=PacketFlag.KEY_FRAME,
+                pts=1,
+                data=CAPTURE_H264,
+            )
+        ],
+        aenter_error=None,
+        handshake=handshake,
+    )
+
+    with patch("custom_components.eversolo.camera.CastSession", lambda client: session):
+        await entity.async_camera_image()
+
+    attrs = hass.states.get(entity_id).attributes
+    assert attrs["stream_width"] == 960
+    assert attrs["stream_height"] == 360
+
+
+async def test_panel_macro_drains_incoming_packets_during_waits(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Incoming video packets are drained while a macro sleeps between taps."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+    session = _FakeCastSession(
+        packets=[
+            CastPacket(type=PacketType.VIDEO, flag=PacketFlag.FRAME, pts=1, data=b"a"),
+            CastPacket(type=PacketType.VIDEO, flag=PacketFlag.FRAME, pts=2, data=b"b"),
+        ],
+        aenter_error=None,
+        bounds=(960, 360),
+    )
+
+    with patch("custom_components.eversolo.camera.CastSession", lambda client: session):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_PANEL_MACRO,
+            {
+                ATTR_ENTITY_ID: entity_id,
+                "taps": [{"x": 100, "y": 100, "delay_ms": 20}],
+            },
+            blocking=True,
+        )
+
+    assert session.packets_read == 2
+    assert session.taps == [(100, 100)]
+    assert session.exited
+
+
+# ------------------------------------------------------------------
+# Audit round (#43): schema-level coordinate bounds.
+# ------------------------------------------------------------------
+
+
+async def test_tap_panel_rejects_an_absurd_coordinate(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """The schema max keeps absurd coordinates from ever reaching the device (audit)."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+
+    with (
+        _patched_cast_session(),
+        pytest.raises(vol.Invalid),
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_TAP_PANEL,
+            {ATTR_ENTITY_ID: entity_id, "x": 100000, "y": 5},
+            blocking=True,
+        )
+
+
+async def test_panel_macro_rejects_an_absurd_coordinate(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Same schema bound on the macro path (audit)."""
+    prime_device(aioclient_mock)
+    await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_panel_camera")
+
+    with (
+        _patched_cast_session(),
+        pytest.raises(vol.Invalid),
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_PANEL_MACRO,
+            {
+                ATTR_ENTITY_ID: entity_id,
+                "taps": [{"x": 100000, "y": 5, "delay_ms": 0}],
+            },
+            blocking=True,
+        )
+
+
+def test_service_selectors_match_the_code_schema_bounds() -> None:
+    """services.yaml's advertised bounds ARE the code schema's bounds (SA-06).
+
+    The selector is what the UI advertises; the vol schema is what the code
+    enforces. Round #43's audit found the two can drift apart independently —
+    a UI promising 0..300 against a schema accepting 0..4096, or the reverse —
+    so both sides are asserted against the same module constants here, and the
+    macro's per-tap schema is introspected for its bounds rather than trusted
+    to stay wired to them.
+    """
+    services = yaml.safe_load(
+        (
+            Path(__file__).parents[1]
+            / "custom_components"
+            / "eversolo"
+            / "services.yaml"
+        ).read_text(encoding="utf-8")
+    )
+
+    tap_panel = services[SERVICE_TAP_PANEL]["fields"]
+    for field in ("x", "y"):
+        selector = tap_panel[field]["selector"]["number"]
+        assert selector["min"] == 0
+        assert selector["max"] == _MAX_COORD
+
+    # The macro's taps field is deliberately a bare object selector — the
+    # per-tap bounds live in _TAP_SCHEMA alone, so the selector promises
+    # nothing that could drift. Introspect the schema instead.
+    macro = services[SERVICE_PANEL_MACRO]["fields"]
+    # services.yaml's bare "object:" key parses as None — the selector
+    # carries no properties of its own.
+    assert macro["taps"]["selector"] == {"object": None}
+    for marker, validator in _TAP_SCHEMA.schema.items():
+        range_ = next(v for v in validator.validators if isinstance(v, vol.Range))
+        expected_max = (
+            _MACRO_MAX_DELAY_MS if marker.schema == "delay_ms" else _MAX_COORD
+        )
+        assert (range_.min, range_.max) == (0, expected_max)

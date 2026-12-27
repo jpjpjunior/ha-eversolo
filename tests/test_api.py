@@ -11,6 +11,7 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClien
 from custom_components.eversolo.api import (
     EversoloApiClient,
     EversoloApiClientCommunicationError,
+    EversoloApiClientError,
 )
 from custom_components.eversolo.data import (
     EversoloProcessing,
@@ -357,3 +358,129 @@ async def test_stop_cast_session_carries_the_allocated_port(
     _, url, *_ = aioclient_mock.mock_calls[-1]
     assert url.path == path
     assert dict(url.query) == {"mode": "0", "port": "7007"}
+
+
+async def test_send_key_hits_the_remote_control_endpoint(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """``send_key`` rides the volume steps' own endpoint, with the key in the query (#41)."""
+    path = "/ZidooControlCenter/RemoteControl/sendkey"
+    aioclient_mock.get(f"{BASE_URL}{path}", text='{"status":200}')
+
+    await _client(hass).async_send_key("Key.Home")
+
+    _, url, *_ = aioclient_mock.mock_calls[-1]
+    assert url.path == path
+    assert dict(url.query) == {"key": "Key.Home"}
+
+
+async def test_send_key_url_quotes_the_key_value(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A slash-bearing key value stays one query parameter and never reaches the path (#41).
+
+    yarl re-encodes ``%2F`` as ``/`` inside a query string, so the raw wire form is
+    not observable through this seam; what is observable is that the value arrived
+    as a single ``key`` parameter on the sendkey path, not as URL structure.
+    """
+    path = "/ZidooControlCenter/RemoteControl/sendkey"
+    aioclient_mock.get(f"{BASE_URL}{path}", text='{"status":200}')
+
+    await _client(hass).async_send_key("Key.Weird/Name")
+
+    _, url, *_ = aioclient_mock.mock_calls[-1]
+    assert url.path == path
+    assert dict(url.query) == {"key": "Key.Weird/Name"}
+
+
+@pytest.mark.parametrize(
+    "bad_setter",
+    ["@evil.com/set?index=", "//evil.com/set?index=", "http://evil.com/set?index="],
+)
+async def test_write_setting_rejects_non_relative_paths(
+    hass: HomeAssistant, bad_setter: str
+) -> None:
+    """Device-supplied setter URLs must be root-relative paths, never authority redirects."""
+    with pytest.raises(EversoloApiClientError, match="Invalid device API path"):
+        await _client(hass).async_write_setting(bad_setter, 1)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    ["@evil.com/img.png", "//evil.com/img.png", "http://evil.com/img.png"],
+)
+async def test_create_image_url_by_path_rejects_non_relative_paths(
+    hass: HomeAssistant, bad_path: str
+) -> None:
+    """Malformed or redirecting image paths degrade to None instead of redirecting."""
+    assert _client(hass).create_image_url_by_path(bad_path) is None
+
+
+async def test_set_input_and_output_quote_tag_values(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Input/output tags are URL-quoted so special characters stay in the query."""
+    input_path = "/ZidooMusicControl/v2/setInputList"
+    output_path = "/ZidooMusicControl/v2/setOutInputList"
+    aioclient_mock.get(f"{BASE_URL}{input_path}", text='{"status":200}')
+    aioclient_mock.get(f"{BASE_URL}{output_path}", text='{"status":200}')
+
+    await _client(hass).async_set_input(1, "XMOS&evil=1")
+    _, url, *_ = aioclient_mock.mock_calls[-1]
+    assert dict(url.query) == {"tag": "XMOS&evil=1", "index": "1"}
+
+    await _client(hass).async_set_output(2, "XLR&evil=1")
+    _, url, *_ = aioclient_mock.mock_calls[-1]
+    assert dict(url.query) == {"tag": "XLR&evil=1", "index": "2"}
+
+
+# ------------------------------------------------------------------
+# Audit round (#43): transport and URL-boundary hardening.
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [301, 302, 307])
+async def test_a_redirect_from_the_device_is_refused_not_followed(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, status: int
+) -> None:
+    """A spoofed device must not send HA's shared session to a second URL (audit).
+
+    The root-relative path validation on ``_url`` constrains only the first
+    hop; anything answering with a redirect is a comms error instead.
+    """
+    aioclient_mock.get(
+        f"{BASE_URL}/ZidooMusicControl/v2/getState",
+        status=status,
+        headers={"Location": "http://10.0.0.1/internal"},
+    )
+
+    with pytest.raises(
+        EversoloApiClientCommunicationError, match="Unexpected redirect"
+    ):
+        await _client(hass).async_read_state()
+
+
+async def test_screensaver_write_rejects_a_non_numeric_index(
+    hass: HomeAssistant,
+) -> None:
+    """The keep-alive index rides device JSON; a hostile string must not inject query params (audit)."""
+    with pytest.raises(EversoloApiClientError, match="Invalid screensaver index"):
+        await _client(hass).async_set_screensaver_time("3&tag=x")
+
+
+@pytest.mark.parametrize("bad_id", [None, "", "1&target=9", "9;x", "abc", {}, []])
+async def test_a_non_numeric_song_id_yields_no_image_url(
+    hass: HomeAssistant, bad_id: object
+) -> None:
+    """Browse ids come off device JSON; a malformed one returns None, not an injectable URL."""
+    assert _client(hass).create_image_url_by_song_id(bad_id, 1) is None
+
+
+async def test_a_numeric_string_song_id_still_builds_the_url(
+    hass: HomeAssistant,
+) -> None:
+    """Numeric strings keep working — the coercion accepts them, as data.py does."""
+    url = _client(hass).create_image_url_by_song_id("123", None)
+    assert url is not None
+    assert "id=123" in url
+    assert "musicType=0" in url

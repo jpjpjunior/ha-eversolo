@@ -1,6 +1,9 @@
 {
   "domain": "eversolo",
   "name": "Eversolo",
+  "categories": [
+    "media_entertainment.speakers_audio"
+  ],
   "codeowners": [
     "@tmeynell"
   ],
@@ -13,7 +16,7 @@
   "issue_tracker": "https://github.com/tmeynell/ha-eversolo/issues",
   "requirements": [
     "av>=16.0.1",
-    "wakeonlan==3.1.0"
+    "wakeonlan>=3.1.0"
   ],
   "ssdp": [
     {

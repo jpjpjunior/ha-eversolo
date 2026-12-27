@@ -14,14 +14,20 @@ from custom_components.eversolo.const import (
     PROCESSING_GATE_CYCLES,
     SETTINGS_REFRESH_CYCLES,
 )
+from custom_components.eversolo.coordinator import SETTINGS_SHARD_INTERVAL
 from custom_components.eversolo.data import EversoloData
 
 from .helpers import (
+    GET_DAC_FILTER,
+    GET_INPUT_OUTPUT,
     GET_MASTER_CLOCK,
     GET_MODEL,
     GET_POWER_OPTION,
     GET_SCREEN_BRIGHTNESS,
     GET_STATE,
+    GET_SUB_OUTPUT,
+    GET_SYSTEM_SETTINGS,
+    GET_UPSAMPLING,
     advance_cycles as _advance,
     calls_to,
     fixture_json,
@@ -37,6 +43,19 @@ def _select_states(hass: HomeAssistant) -> list:
         hass.states.get(entity_id)
         for entity_id in hass.states.async_entity_ids("select")
     ]
+
+
+def _device_for(hass: HomeAssistant, entry_id: str) -> dr.DeviceEntry | None:
+    """Look up the device registry entry for this config entry without async_get_device."""
+    registry = dr.async_get(hass)
+    return next(
+        (
+            device
+            for device in dr.async_entries_for_config_entry(registry, entry_id)
+            if (DOMAIN, entry_id) in device.identifiers
+        ),
+        None,
+    )
 
 
 async def test_both_tiers_land_in_runtime_data(
@@ -72,25 +91,68 @@ async def test_both_tiers_land_in_runtime_data(
     }
 
 
-async def test_settings_tier_refreshes_every_sixth_cycle(
+async def test_settings_tier_is_sharded_across_the_sweep_window(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
 ) -> None:
-    """The live tier is polled every cycle; the settings tier every sixth."""
+    """The live tier polls every cycle; the settings tier one shard per due cycle.
+
+    The whole tier is read once at setup — entities materialize from a complete
+    snapshot — and after that the twelve endpoints rotate in shards of four, one
+    shard every second cycle. Each key still lands on the same six-cycle sweep
+    as before (three shards × two cycles), so the burst per cycle shrinks
+    without any setting going stale for longer (roadmap).
+    """
+    # The A8 fixture has no knob, so the two knob endpoints never answer. The
+    # settings tree, the input/output list and the power menu also answer the
+    # setup profile read (it derives capabilities from them), so they carry one
+    # extra read each.
+    shard_zero = (GET_DAC_FILTER, GET_SUB_OUTPUT)
+    shard_one = (GET_SCREEN_BRIGHTNESS, GET_UPSAMPLING)
+    shard_two = (GET_POWER_OPTION, GET_MASTER_CLOCK)
+
     prime_device(aioclient_mock)
     await _setup(hass)
 
     assert calls_to(aioclient_mock, GET_STATE) == 1
+    # The tree answers twice at setup — the profile read derives capabilities
+    # from it, then the settings tier reads it for its own state.
+    assert calls_to(aioclient_mock, GET_SYSTEM_SETTINGS) == 2
     assert calls_to(aioclient_mock, GET_SCREEN_BRIGHTNESS) == 1
 
-    await _advance(hass, freezer, SETTINGS_REFRESH_CYCLES - 1)
-
-    assert calls_to(aioclient_mock, GET_STATE) == SETTINGS_REFRESH_CYCLES
+    # One cycle short of the shard interval: still only the setup reads.
+    await _advance(hass, freezer, SETTINGS_SHARD_INTERVAL - 1)
+    assert calls_to(aioclient_mock, GET_STATE) == SETTINGS_SHARD_INTERVAL
     assert calls_to(aioclient_mock, GET_SCREEN_BRIGHTNESS) == 1
 
+    # The shard cycle: shard 0 only — the tree, not the brightness slider.
     await _advance(hass, freezer, 1)
+    assert calls_to(aioclient_mock, GET_STATE) == SETTINGS_SHARD_INTERVAL + 1
+    assert calls_to(aioclient_mock, GET_INPUT_OUTPUT) == 3
+    for path in shard_zero:
+        assert calls_to(aioclient_mock, path) == 2, path
+    assert calls_to(aioclient_mock, GET_SCREEN_BRIGHTNESS) == 1
 
-    assert calls_to(aioclient_mock, GET_STATE) == SETTINGS_REFRESH_CYCLES + 1
+    # Two cycles later: shard 1 — brightness and upsampling, still not the tier.
+    await _advance(hass, freezer, SETTINGS_SHARD_INTERVAL)
     assert calls_to(aioclient_mock, GET_SCREEN_BRIGHTNESS) == 2
+    for path in shard_one[1:]:
+        assert calls_to(aioclient_mock, path) == 2, path
+    assert calls_to(aioclient_mock, GET_POWER_OPTION) == 2
+    assert calls_to(aioclient_mock, GET_MASTER_CLOCK) == 1
+
+    # Two more: shard 2 completes the sweep, six cycles after the setup read.
+    await _advance(hass, freezer, SETTINGS_SHARD_INTERVAL)
+    for path, expected in zip(shard_two, (3, 2)):
+        assert calls_to(aioclient_mock, path) == expected, path
+    assert calls_to(aioclient_mock, GET_STATE) == 2 * SETTINGS_SHARD_INTERVAL + 3
+
+    # The sweep wraps: brightness again two shards later — six cycles after
+    # its previous read, exactly the old whole-tier cadence per key.
+    await _advance(hass, freezer, SETTINGS_SHARD_INTERVAL * 2)
+    assert calls_to(aioclient_mock, GET_SCREEN_BRIGHTNESS) == 3
+    # Seven cycles ran before this last advance of four (two shards): the live
+    # tier never skips a cycle, shard or not.
+    assert calls_to(aioclient_mock, GET_STATE) == 11
 
 
 async def test_capabilities_are_detected_once_and_match_the_a8(
@@ -195,7 +257,7 @@ async def test_identity_reaches_the_registry_once_the_device_answers(
     prime_device(aioclient_mock, {GET_STATE: {"exc": aiohttp.ClientError("offline")}})
     entry = await _setup(hass)
 
-    device = dr.async_get(hass).async_get_device({(DOMAIN, entry.entry_id)})
+    device = _device_for(hass, entry.entry_id)
     assert device.model is None
 
     # The unit comes back; the profile read is retried until it lands, so what
@@ -205,7 +267,7 @@ async def test_identity_reaches_the_registry_once_the_device_answers(
     await _advance(hass, freezer, SETTINGS_REFRESH_CYCLES)
 
     assert entry.runtime_data.last_update_success is True
-    device = dr.async_get(hass).async_get_device({(DOMAIN, entry.entry_id)})
+    device = _device_for(hass, entry.entry_id)
     assert device.model == "DMP-A8 Gen 2"
     assert device.sw_version == "v1.1.50"
 
@@ -222,7 +284,7 @@ async def test_a_rename_on_the_device_reaches_the_registry(
     prime_device(aioclient_mock)
     entry = await _setup(hass)
 
-    device = dr.async_get(hass).async_get_device({(DOMAIN, entry.entry_id)})
+    device = _device_for(hass, entry.entry_id)
     assert device.name == "Eversolo DMP-A8 Gen 2"
     (media_player_entity_id,) = hass.states.async_entity_ids("media_player")
 
@@ -232,7 +294,7 @@ async def test_a_rename_on_the_device_reaches_the_registry(
     prime_device(aioclient_mock, {GET_STATE: {"json": renamed_state}})
     await _advance(hass, freezer, 1)
 
-    device = dr.async_get(hass).async_get_device({(DOMAIN, entry.entry_id)})
+    device = _device_for(hass, entry.entry_id)
     assert device.name == "Eversolo Living Room Streamer"
     # The rename doesn't disturb anything else identity carries, nor the
     # entity_id automations key off (#73's explicit constraint) — only the
@@ -259,7 +321,7 @@ async def test_a_blank_live_device_name_does_not_wipe_the_tracked_name(
     prime_device(aioclient_mock, {GET_STATE: {"json": blanked_state}})
     await _advance(hass, freezer, 1)
 
-    device = dr.async_get(hass).async_get_device({(DOMAIN, entry.entry_id)})
+    device = _device_for(hass, entry.entry_id)
     assert device.name == "Eversolo DMP-A8 Gen 2"
 
 
@@ -441,7 +503,7 @@ async def test_identity_lands_while_the_gates_are_still_waiting(
 
     assert entry.runtime_data.capabilities_settled is False
     assert entry.runtime_data.data.device.model == "DMP-A8 Gen 2"
-    device = dr.async_get(hass).async_get_device({(DOMAIN, entry.entry_id)})
+    device = _device_for(hass, entry.entry_id)
     assert device.model == "DMP-A8 Gen 2"
     assert device.sw_version == "v1.1.50"
 

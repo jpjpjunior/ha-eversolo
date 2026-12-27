@@ -896,3 +896,53 @@ def test_a_level_can_assume_a_range_the_device_did_not_report() -> None:
     assert reported.assuming_maximum(255).maximum == 100
     assert silent.assuming_maximum(255).maximum == 255
     assert silent.assuming_maximum(255).percent == 50
+
+
+# ------------------------------------------------------------------
+# Audit round (#43): wrong-typed device fields never crash the hot path.
+# ------------------------------------------------------------------
+
+
+def test_live_parse_survives_wrong_typed_device_fields() -> None:
+    """intputTag/extension as non-strings must not raise AttributeError in the hot path (audit)."""
+    state = fixture_json("getstate_streaming.json")
+    state.setdefault("volumeData", {})["intputTag"] = 5
+    state.setdefault("playingMusic", {})["extension"] = 7
+
+    playback = EversoloPlayback.from_state(state)
+
+    assert playback.play_type is not None or playback.title is None
+
+
+def test_screen_state_survives_wrong_typed_power_entries() -> None:
+    """A non-dict entry in the power menu's data list must not raise (audit)."""
+
+    from custom_components.eversolo.const import POWER_TAG_SCREEN
+    from custom_components.eversolo.data import EversoloScreenState
+
+    state = EversoloScreenState.from_power_option(
+        {"data": ["junk", 5, None, {"tag": POWER_TAG_SCREEN, "name": "Whatever"}]}
+    )
+
+    assert state.is_on is None
+
+
+def test_input_list_survives_wrong_typed_entries() -> None:
+    """A non-dict entry in inputData must not raise (audit)."""
+    inputs = EversoloInputs.from_payload(
+        {"inputData": ["junk", 5, None, {"tag": "XMOS", "index": 1}]}
+    )
+
+    assert inputs.by_tag("XMOS") is not None
+
+
+def test_settings_tree_walk_survives_hostile_depth() -> None:
+    """A deeply nested settings tree must not hit RecursionError — explicit stack (audit)."""
+
+    from custom_components.eversolo.data import _iter_setting_tags
+
+    node: dict = {"tag": "deep"}
+    for _ in range(2000):
+        node = {"child": node}
+
+    assert _iter_setting_tags(node) == {"deep"}

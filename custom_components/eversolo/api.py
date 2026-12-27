@@ -30,6 +30,7 @@ from .data import (
     EversoloProcessing,
     EversoloProfile,
     EversoloVisualization,
+    _as_int,
 )
 
 
@@ -67,6 +68,12 @@ class EversoloApiClient:
 
     def _url(self, path: str) -> str:
         """Build a full URL for a port-9529 API path."""
+        if (
+            not isinstance(path, str)
+            or not path.startswith("/")
+            or path.startswith("//")
+        ):
+            raise EversoloApiClientError(f"Invalid device API path: {path!r}")
         return f"http://{self._host}:{self._port}{path}"
 
     async def _read(self, path: str) -> dict | list[dict]:
@@ -179,7 +186,17 @@ class EversoloApiClient:
         Re-issuing the device's own *current* index is a safe keep-alive: it
         resets the idle-since-last-write clock without changing anything the
         user configured (RESEARCH.md, "Ticket 09").
+
+        ``currentIndex`` rides a device payload (the coordinator re-issues
+        whatever the list reported), so it is coerced here: a malformed or
+        hostile value must not inject query parameters into this write.
         """
+        raw_index = index
+        index = _as_int(index)
+        if index is None:
+            raise EversoloApiClientError(
+                f"Invalid screensaver index: {raw_index!r}",
+            )
         await self._command(
             f"/SystemSettings/displaySettings/setScreensaverTime?index={index}"
         )
@@ -385,6 +402,25 @@ class EversoloApiClient:
             "/ZidooControlCenter/RemoteControl/sendkey?key=Key.VolumeDown"
         )
 
+    async def async_send_key(self, key: str) -> None:
+        """Send one remote-control key to the device (``send_key``, #41).
+
+        The same ``/ZidooControlCenter/RemoteControl/sendkey`` endpoint the
+        volume step methods already use — live-verified there for
+        ``Key.VolumeUp``/``Key.VolumeDown`` — with the rest of the ``Key.*``
+        vocabulary the vendor's on-screen remote sends; :const:`.REMOTE_KEYS`
+        curates what is offered and why. The endpoint answers HTTP 200 with a
+        JSON status body regardless of whether the key is one it knows, so an
+        unknown key is a no-op on the unit and never an error here — this API's
+        habit of lying in both directions again, and the reason the offered set
+        lives in one place for the probe script to confirm live. ``key`` is one
+        of that set, validated by the service schema before it gets here; the
+        quoting is defence in depth, not trust in the caller.
+        """
+        await self._command(
+            f"/ZidooControlCenter/RemoteControl/sendkey?key={quote(key, safe='')}"
+        )
+
     async def async_volume_up(self) -> None:
         """Increases the volume by one step."""
         await self._command(
@@ -414,7 +450,7 @@ class EversoloApiClient:
     async def async_set_input(self, index: int, tag: str) -> None:
         """Set the input/source."""
         await self._command(
-            f"/ZidooMusicControl/v2/setInputList?tag={tag}&index={index}"
+            f"/ZidooMusicControl/v2/setInputList?tag={quote(tag, safe='')}&index={index}"
         )
 
     async def async_set_loop_mode(self, loop: int) -> None:
@@ -424,7 +460,7 @@ class EversoloApiClient:
     async def async_set_output(self, index: int, tag: str) -> None:
         """Set the output."""
         await self._command(
-            f"/ZidooMusicControl/v2/setOutInputList?tag={tag}&index={index}"
+            f"/ZidooMusicControl/v2/setOutInputList?tag={quote(tag, safe='')}&index={index}"
         )
 
     async def async_get_albums(self, start: int, count: int) -> dict:
@@ -562,7 +598,9 @@ class EversoloApiClient:
     # Image URL helpers.
     # ------------------------------------------------------------------
 
-    def create_image_url_by_song_id(self, song_id, music_type: int | None) -> str:
+    def create_image_url_by_song_id(
+        self, song_id: int, music_type: int | None
+    ) -> str | None:
         """Create url to fetch a track/disc cover when using the internal player.
 
         ``musicType`` and ``type`` are both required — the endpoint 806s
@@ -580,16 +618,29 @@ class EversoloApiClient:
         ``type=1`` (``MusicImageLoader.album()``'s ``TYPE_ALBUM``) instead —
         live-verified against the A8 while chasing #47's browse_media
         thumbnails showing blank for every album.
+
+        The id comes straight off device JSON on the browse paths, so it is
+        coerced here: a malformed value returns ``None`` (no thumbnail) rather
+        than injecting query parameters into a URL HA clients fetch.
         """
-        music_type = 0 if music_type is None else music_type
+        song_id = _as_int(song_id)
+        if song_id is None:
+            return None
+        music_type = _as_int(music_type) or 0
         image_type = 1 if music_type == 2 else 4
         return self._url(
             f"/ZidooMusicControl/v2/getImage?id={song_id}&musicType={music_type}"
             f"&type={image_type}&target=16"
         )
 
-    def create_image_url_by_path(self, path) -> str:
+    def create_image_url_by_path(self, path: str) -> str | None:
         """Create url to fetch album covers when using AirPlay by concatting the path."""
+        if (
+            not isinstance(path, str)
+            or not path.startswith("/")
+            or path.startswith("//")
+        ):
+            return None
         return self._url(path)
 
     def create_image_url_or_none(self, path: str | None) -> str | None:
@@ -646,7 +697,17 @@ class EversoloApiClient:
                     url=url,
                     headers=headers,
                     json=data,
+                    # The device (or anything spoofing it on the LAN) must not
+                    # send HA's shared session to a second, arbitrary URL: the
+                    # root-relative validation on `_url` constrains only the
+                    # first hop, so redirects are refused outright rather than
+                    # followed. Nothing in this API is reached by redirect.
+                    allow_redirects=False,
                 )
+                if 300 <= response.status < 400:
+                    raise EversoloApiClientCommunicationError(
+                        f"Unexpected redirect ({response.status}) from {url}",
+                    )
                 response.raise_for_status()
                 if parse_json:
                     return await response.json(content_type=None)

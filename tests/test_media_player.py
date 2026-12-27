@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import aiohttp
 import pytest
+import voluptuous as vol
 from homeassistant.components.media_player import (
     ATTR_INPUT_SOURCE,
     ATTR_MEDIA_CONTENT_ID,
@@ -35,22 +36,27 @@ from homeassistant.const import (
     ATTR_SUPPORTED_FEATURES,
     SERVICE_MEDIA_NEXT_TRACK,
     SERVICE_MEDIA_PAUSE,
+    SERVICE_MEDIA_PLAY_PAUSE,
     SERVICE_MEDIA_PREVIOUS_TRACK,
     SERVICE_MEDIA_SEEK,
     SERVICE_TURN_OFF,
+    SERVICE_VOLUME_DOWN,
+    SERVICE_VOLUME_UP,
     SERVICE_TURN_ON,
     SERVICE_VOLUME_MUTE,
     SERVICE_VOLUME_SET,
     STATE_UNAVAILABLE,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from custom_components.eversolo import wake_on_lan
+from custom_components.eversolo.media_player import SERVICE_SEND_KEY
 from custom_components.eversolo.const import (
     CD_SOURCE,
     DEFAULT_CD_IMAGE_URL_PATH,
+    DOMAIN,
     SETTING_TAG_CD_AUTO_PLAY,
     WAKE_ON_LAN_PORTS,
 )
@@ -66,6 +72,7 @@ from .helpers import (
     PLAY_CD_MUSIC,
     REMOVE_ALL_PLAY_QUEUE,
     SEARCH_MUSIC,
+    SENDKEY,
     SET_INPUT,
     SET_POWER_OPTION,
     UNIQUE_ID,
@@ -494,6 +501,35 @@ async def test_a_player_that_cannot_be_woken_still_goes_unavailable(
     await hass.async_block_till_done()
 
     assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
+
+
+async def test_a_unit_silent_since_setup_reads_off_rather_than_unavailable(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A unit that was already off when Home Assistant started is off, not gone.
+
+    Nothing has latched yet — no profile read, so no capabilities, so the
+    boot-capable carve-out above cannot vouch for this unit — and the first
+    refresh failed outright. Reading that silence as "unavailable" told the
+    user their player had vanished, when the state its user left it in is
+    off. The config flow proved a unit lives at this host; the wake controls
+    stay gated on the profile read, so nothing is offered to a unit that has
+    never said it accepts them.
+    """
+    prime_device(aioclient_mock, {GET_STATE: {"exc": aiohttp.ClientError("offline")}})
+    entry = await setup_integration(hass)
+    entity_id = entity_id_for(hass, "_media_player")
+
+    assert hass.states.get(entity_id).state != STATE_UNAVAILABLE
+    assert hass.states.get(entity_id).state == MediaPlayerState.OFF
+
+    # It stays off for as long as the silence lasts — not unavailable.
+    aioclient_mock.clear_requests()
+    prime_device(aioclient_mock, {GET_STATE: {"exc": aiohttp.ClientError("offline")}})
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    assert hass.states.get(entity_id).state == MediaPlayerState.OFF
 
 
 async def test_source_list_is_the_hardware_inputs_plus_the_synthetic_cd(
@@ -1148,3 +1184,197 @@ async def test_turn_off_sends_the_poweroff_command_and_updates_optimistically(
 
     assert query_of(aioclient_mock, SET_POWER_OPTION) == {"tag": "poweroff"}
     assert hass.states.get(entity_id).state == MediaPlayerState.OFF
+
+
+async def test_send_key_service_sends_the_chosen_key(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """``eversolo.send_key`` goes to sendkey with exactly the key asked for (#41).
+
+    Entity services register under the integration's own domain — the same
+    namespace ``eversolo.tap_panel`` already lives in — targeted at the media
+    player entity.
+    """
+    entity_id = await _player(hass, aioclient_mock, _streaming())
+
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_SEND_KEY,
+        {ATTR_ENTITY_ID: entity_id, "key": "Key.Home"},
+        blocking=True,
+    )
+
+    assert calls_to(aioclient_mock, SENDKEY) == 1
+    assert query_of(aioclient_mock, SENDKEY) == {"key": "Key.Home"}
+
+
+async def test_send_key_service_rejects_a_key_outside_the_offered_set(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Anything outside REMOTE_KEYS is refused before a request leaves HA (#41).
+
+    ``Key.Power`` is the pointed choice: the power actions have their own
+    confirmed endpoints, and the service must not grow a second path to them.
+    The schema-level rejection surfaces as voluptuous's own error, not a
+    service validation error — this is the schema, not a handler.
+    """
+    entity_id = await _player(hass, aioclient_mock, _streaming())
+
+    with pytest.raises(vol.Invalid):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SEND_KEY,
+            {ATTR_ENTITY_ID: entity_id, "key": "Key.Power"},
+            blocking=True,
+        )
+
+    assert calls_to(aioclient_mock, SENDKEY) == 0
+
+
+async def test_send_key_service_fails_legibly_when_device_unreachable(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A comms fault during ``eversolo.send_key`` surfaces as HomeAssistantError."""
+    entity_id = await _player(
+        hass,
+        aioclient_mock,
+        _streaming() | {SENDKEY: {"exc": aiohttp.ClientError("offline")}},
+    )
+
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SEND_KEY,
+            {ATTR_ENTITY_ID: entity_id, "key": "Key.Home"},
+            blocking=True,
+        )
+
+
+# ------------------------------------------------------------------
+# Audit round (#43): device-controlled art URLs.
+# ------------------------------------------------------------------
+
+
+async def test_device_hosted_absolute_art_is_served_directly(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """An absolute art URL pointing back at the device itself is returned as-is (audit)."""
+    state = fixture_json("getstate_streaming.json")
+    state["everSoloPlayInfo"]["icon"] = f"{BASE_URL}/data/cover.png"
+
+    entity_id = await _player(hass, aioclient_mock, {GET_STATE: {"json": state}})
+
+    assert (
+        entity_object(hass, entity_id).media_image_url == f"{BASE_URL}/data/cover.png"
+    )
+
+
+async def test_art_pointing_somewhere_else_is_never_fetched(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A device-named absolute URL for a *different* host is not HA's fetch target (audit: SSRF)."""
+    state = fixture_json("getstate_streaming.json")
+    state["everSoloPlayInfo"]["icon"] = "http://10.9.9.9/admin/metadata"
+
+    entity_id = await _player(hass, aioclient_mock, {GET_STATE: {"json": state}})
+
+    url = entity_object(hass, entity_id).media_image_url
+    assert url is None or not str(url).startswith("http://10.9.9.9")
+
+
+async def test_art_prefix_lookalikes_are_not_absolute_urls(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """The old ``startswith("http")`` matched ``"httpfoo"``; scheme parsing does not (audit)."""
+    state = fixture_json("getstate_streaming.json")
+    state["everSoloPlayInfo"]["icon"] = "httpfoo/bar.png"
+
+    entity_id = await _player(hass, aioclient_mock, {GET_STATE: {"json": state}})
+
+    assert entity_object(hass, entity_id).media_image_url != "httpfoo/bar.png"
+
+
+async def test_send_key_error_names_the_key_not_the_url(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A comms fault during send_key raises a message without the device URL (audit)."""
+    entity_id = await _player(
+        hass,
+        aioclient_mock,
+        _streaming() | {SENDKEY: {"exc": aiohttp.ClientError("offline")}},
+    )
+
+    with pytest.raises(
+        HomeAssistantError, match="^Could not send key Key.Home to Eversolo$"
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_SEND_KEY,
+            {ATTR_ENTITY_ID: entity_id, "key": "Key.Home"},
+            blocking=True,
+        )
+
+
+# ------------------------------------------------------------------
+# Roadmap round: the whole command surface wraps comms faults the way
+# send_key already did — a clean HomeAssistantError, never the typed comms
+# error with the device URL baked into it.
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("service", "payload", "endpoint"),
+    [
+        (SERVICE_VOLUME_SET, {ATTR_MEDIA_VOLUME_LEVEL: 0.5}, SET_VOLUME),
+        (SERVICE_VOLUME_UP, {}, SENDKEY),
+        (SERVICE_VOLUME_DOWN, {}, SENDKEY),
+        (SERVICE_VOLUME_MUTE, {ATTR_MEDIA_VOLUME_MUTED: True}, SET_MUTE),
+        (SERVICE_MEDIA_SEEK, {ATTR_MEDIA_SEEK_POSITION: 42}, SEEK_TO),
+        (SERVICE_MEDIA_PLAY_PAUSE, {}, PLAY_OR_PAUSE),
+        (SERVICE_MEDIA_NEXT_TRACK, {}, PLAY_NEXT),
+        (SERVICE_MEDIA_PREVIOUS_TRACK, {}, PLAY_LAST),
+        (SERVICE_TURN_OFF, {}, SET_POWER_OPTION),
+    ],
+)
+async def test_a_comms_fault_on_any_command_reads_the_same_way(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    service: str,
+    payload: dict,
+    endpoint: str,
+) -> None:
+    """Every device command fails legibly, without leaking the device URL.
+
+    The injected comms fault's own message carries the device URL, so a raw
+    propagation would show it verbatim in the service-call error; the wrapped
+    one must not.
+    """
+    entity_id = await _player(
+        hass,
+        aioclient_mock,
+        _streaming() | {endpoint: {"exc": aiohttp.ClientError(f"offline {BASE_URL}")}},
+    )
+
+    with pytest.raises(HomeAssistantError, match="^Could not ") as caught:
+        await _call(hass, service, entity_id, **payload)
+
+    assert BASE_URL not in str(caught.value)
+
+
+async def test_volume_is_never_written_from_a_useless_range(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A device reporting maximum below minimum is 'unknown range' on writes too.
+
+    The read side already reports no level for a non-positive span; the write
+    path used to compute one anyway — a slider drag would land somewhere in
+    the inverted range instead of nowhere (roadmap).
+    """
+    state = fixture_json("getstate_streaming.json")
+    state["volumeData"]["minVolume"] = 60
+    state["volumeData"]["maxVolume"] = 50
+    entity_id = await _player(hass, aioclient_mock, {GET_STATE: {"json": state}})
+
+    await _call(hass, SERVICE_VOLUME_SET, entity_id, **{ATTR_MEDIA_VOLUME_LEVEL: 0.5})
+
+    assert calls_to(aioclient_mock, SET_VOLUME) == 0

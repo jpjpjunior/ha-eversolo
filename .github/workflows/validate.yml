@@ -6,10 +6,14 @@ on:
     - cron:  "0 0 * * *"
   push:
     branches:
-      - "main"
+      - "**"
   pull_request:
     branches:
       - "main"
+      - "dmp-a10-enhancements"
+
+permissions:
+  contents: read
 
 jobs:
   hassfest: # https://developers.home-assistant.io/blog/2020/04/16/hassfest

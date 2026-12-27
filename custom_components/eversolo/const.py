@@ -17,6 +17,16 @@ DEFAULT_PORT = 9529
 LIVE_UPDATE_INTERVAL = 5
 SETTINGS_REFRESH_CYCLES = 6
 
+# The settings tier's endpoints are split across this many shards, one shard
+# read per due cycle: a cycle then waits on a third of the tier instead of all
+# of it — the device times out under parallel load, and twelve sequential
+# reads stretch the whole cycle's tail. One shard every
+# ``SETTINGS_REFRESH_CYCLES // SETTINGS_SHARD_COUNT`` cycles still lands each
+# key on the same six-cycle sweep as before. Must divide
+# SETTINGS_REFRESH_CYCLES; anything else falls back to one shard (the old
+# whole-tier burst) in the coordinator.
+SETTINGS_SHARD_COUNT = 3
+
 # How many live cycles the DSP and EQ gates are waited for before their absence
 # is read as "this unit has neither". Those two alone are carried by
 # ``getState``, so unlike every other capability they can be *omitted* rather
@@ -158,6 +168,32 @@ WAKE_ON_LAN_PORTS = (9, 9517)
 # immediately after the soft-off command, not random packet loss. 20 s clears
 # every observed failure with margin.
 WAKE_ON_LAN_RETRY_DELAY = 20
+
+# Remote-control keys the ``send_key`` entity service accepts (#41), through the
+# Zidoo-lineage ``/ZidooControlCenter/RemoteControl/sendkey`` endpoint. Only
+# ``Key.VolumeUp``/``Key.VolumeDown`` are live-verified on the reference unit —
+# they are the volume step methods' own spellings (api.py); the rest follow the
+# same ``Key.*`` namespace the vendor's on-screen remote sends and are accepted
+# here on that basis, for the probe script to confirm live and trim. The device
+# answers HTTP 200 whether or not it knows a key, so an unknown one is a no-op
+# on the unit, not an error — a wrong entry can never do damage this way, which
+# is also why ``Key.Power`` is deliberately absent: the power actions already
+# have their own confirmed endpoints and nothing needs a second path there.
+REMOTE_KEYS = frozenset(
+    {
+        "Key.VolumeUp",  # live-verified: async_volume_up's own endpoint
+        "Key.VolumeDown",  # live-verified: async_volume_down's own endpoint
+        "Key.Mute",
+        "Key.Home",
+        "Key.Back",
+        "Key.OK",
+        "Key.Menu",
+        "Key.Up",
+        "Key.Down",
+        "Key.Left",
+        "Key.Right",
+    }
+)
 
 # Tags in the getSystemSettings tree, which is where the device reports both
 # that a feature exists — its tag is absent on units without the hardware — and,

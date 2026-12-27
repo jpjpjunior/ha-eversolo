@@ -30,6 +30,7 @@ from custom_components.eversolo.cast_session import (
     PacketType,
     TouchAction,
     encode_touch_event,
+    _MAX_PACKET_BYTES,
     read_packet,
 )
 
@@ -211,10 +212,10 @@ def test_handshake_raises_cast_session_error_not_key_error_on_a_missing_field() 
 # ------------------------------------------------------------------
 
 
-async def test_session_connects_to_the_handshakes_own_ip_and_port(
+async def test_session_connects_to_the_configured_host_and_allocated_port(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    """Entering the session opens the TCP socket the handshake just allocated."""
+    """TCP connect always targets the configured host, never an arbitrary handshake IP."""
     aioclient_mock.get(f"{BASE_URL}{SETCASTMODE}", json=HANDSHAKE_PAYLOAD)
     fake_writer = _FakeWriter()
 
@@ -226,7 +227,7 @@ async def test_session_connects_to_the_handshakes_own_ip_and_port(
             assert session.handshake is not None
             assert session.handshake.port == 7007
 
-    open_connection.assert_awaited_once_with("192.168.0.63", 7007)
+    open_connection.assert_awaited_once_with(HOST, 7007)
 
 
 async def test_session_tears_down_the_device_side_session_on_the_normal_path(
@@ -401,3 +402,112 @@ async def test_session_tap_rejects_coordinates_outside_stream_bounds(
                 await session.async_tap(x, y)
 
     assert fake_writer.written == bytearray()
+
+
+@pytest.mark.parametrize(("x", "y"), [(959, 359), (0, 0)])
+async def test_validate_point_accepts_every_point_inside_the_stream_bounds(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, x: int, y: int
+) -> None:
+    """``validate_point`` is the pre-flight half of ``async_tap`` — same bounds, no writes (#41)."""
+    aioclient_mock.get(f"{BASE_URL}{SETCASTMODE}", json=HANDSHAKE_PAYLOAD)
+    fake_writer = _FakeWriter()
+
+    with patch(
+        "custom_components.eversolo.cast_session.asyncio.open_connection",
+        AsyncMock(return_value=(_reader_with(b""), fake_writer)),
+    ):
+        async with CastSession(_client(hass)) as session:
+            session.validate_point(x, y)  # does not raise
+
+    assert fake_writer.written == bytearray()
+
+
+@pytest.mark.parametrize(("x", "y"), [(-1, 0), (0, -1), (960, 0), (0, 360)])
+async def test_validate_point_rejects_points_outside_the_stream_bounds(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, x: int, y: int
+) -> None:
+    """The same bounds ``async_tap`` enforces, callable before anything is sent (#41)."""
+    aioclient_mock.get(f"{BASE_URL}{SETCASTMODE}", json=HANDSHAKE_PAYLOAD)
+    fake_writer = _FakeWriter()
+
+    with patch(
+        "custom_components.eversolo.cast_session.asyncio.open_connection",
+        AsyncMock(return_value=(_reader_with(b""), fake_writer)),
+    ):
+        async with CastSession(_client(hass)) as session:
+            with pytest.raises(CastCoordinateError):
+                session.validate_point(x, y)
+
+    assert fake_writer.written == bytearray()
+
+
+async def test_validate_point_requires_an_open_session() -> None:
+    """No handshake yet means no bounds to check against (#41).
+
+    The client is never touched before the open-session guard fires, so a bare
+    session built directly — no seam — is the honest fixture for this one.
+    """
+    session = CastSession(client=None)
+
+    with pytest.raises(CastSessionError):
+        session.validate_point(0, 0)
+
+
+async def test_read_packet_rejects_an_oversized_frame_length() -> None:
+    """A huge frame length prefix fails before allocating gigabytes of memory."""
+    reader = _reader_with(struct.pack(">i", _MAX_PACKET_BYTES + 1))
+
+    with pytest.raises(CastSessionError, match="impossible frame length"):
+        await read_packet(reader)
+
+
+@pytest.mark.parametrize("bad_port", [0, -1, 65536, "7007", True])
+def test_handshake_rejects_invalid_ports(bad_port: object) -> None:
+    """Handshake ports outside 1..65535 (or non-ints) raise CastSessionError."""
+    payload = {**HANDSHAKE_PAYLOAD, "port": bad_port}
+
+    with pytest.raises(CastSessionError, match="invalid port"):
+        CastHandshake.from_payload(payload, fallback_host=HOST)
+
+
+# ------------------------------------------------------------------
+# Audit round (#43): handshake and frame robustness.
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_dim", [0, -1, 16385, "960", True, None])
+def test_handshake_rejects_invalid_video_width(bad_dim: object) -> None:
+    """Stream bounds gate tap validation and touch packets; a hostile value fails loudly (audit)."""
+    payload = {**HANDSHAKE_PAYLOAD, "videoWidth": bad_dim}
+
+    with pytest.raises(CastSessionError, match="invalid videoWidth"):
+        CastHandshake.from_payload(payload, fallback_host=HOST)
+
+
+@pytest.mark.parametrize("bad_dim", [0, 16385, "360", True])
+def test_handshake_rejects_invalid_video_height(bad_dim: object) -> None:
+    """Same admission rule on the height half (audit)."""
+    payload = {**HANDSHAKE_PAYLOAD, "videoHeight": bad_dim}
+
+    with pytest.raises(CastSessionError, match="invalid videoHeight"):
+        CastHandshake.from_payload(payload, fallback_host=HOST)
+
+
+async def test_read_packet_rejects_an_unknown_packet_type() -> None:
+    """An unknown type/flag is a protocol violation, not a bare ValueError (audit).
+
+    Frame shape: [4-byte length=10][type][flag][8-byte pts] — type 9 exists in
+    no PacketType member.
+    """
+    reader = _reader_with(struct.pack(">i", 10) + bytes([9, 0]) + b"\x00" * 8)
+
+    with pytest.raises(CastSessionError, match="unknown packet type/flag"):
+        await read_packet(reader)
+
+
+async def test_read_packet_rejects_an_unknown_packet_flag() -> None:
+    """Same on the flag byte (audit)."""
+    reader = _reader_with(struct.pack(">i", 10) + bytes([1, 7]) + b"\x00" * 8)
+
+    with pytest.raises(CastSessionError, match="unknown packet type/flag"):
+        await read_packet(reader)

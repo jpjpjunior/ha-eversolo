@@ -22,3 +22,43 @@ tap_panel:
           max: 4096
           step: 1
           mode: box
+send_key:
+  target:
+    entity:
+      integration: eversolo
+      domain: media_player
+  fields:
+    key:
+      required: true
+      example: "Key.Home"
+      selector:
+        select:
+          options:
+            - "Key.VolumeUp"
+            - "Key.VolumeDown"
+            - "Key.Mute"
+            - "Key.Home"
+            - "Key.Back"
+            - "Key.OK"
+            - "Key.Menu"
+            - "Key.Up"
+            - "Key.Down"
+            - "Key.Left"
+            - "Key.Right"
+          mode: dropdown
+panel_macro:
+  target:
+    entity:
+      integration: eversolo
+      domain: camera
+  fields:
+    taps:
+      required: true
+      example:
+        - x: 480
+          y: 180
+          delay_ms: 1000
+        - x: 480
+          y: 240
+      selector:
+        object:

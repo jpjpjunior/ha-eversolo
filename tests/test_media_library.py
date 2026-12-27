@@ -8,6 +8,7 @@ from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from custom_components.eversolo.media_library import (
+    _FETCH_ALL,
     LIBRARY_ALBUMS,
     LIBRARY_ARTISTS,
     LIBRARY_RECENTLY_PLAYED,
@@ -323,3 +324,85 @@ async def test_getfolders_is_never_called(
     await player.async_browse_media(LIBRARY_RECENTLY_PLAYED)
 
     assert calls_to(aioclient_mock, GET_FOLDERS) == 0
+
+
+# ------------------------------------------------------------------
+# Audit round (#43): device-controlled ids in the browse tree.
+# ------------------------------------------------------------------
+
+
+async def test_search_skips_malformed_hits(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A hit that is not a dict, or whose result is not one, is skipped — not a traceback (audit)."""
+    entity = await _player(
+        hass,
+        aioclient_mock,
+        _library_overrides(
+            **{
+                SEARCH_MUSIC: {
+                    "array": [
+                        "junk",
+                        5,
+                        {"result": None},
+                        {"result": "also junk"},
+                        {"result": {"id": 5, "title": "Song"}},
+                    ]
+                }
+            }
+        ),
+    )
+
+    children = await async_search_library(entity.coordinator.client, "x")
+
+    assert [child.title for child in children] == ["Song"]
+
+
+async def test_search_skips_tracks_with_non_numeric_ids(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A non-numeric track id cannot build a safe thumbnail URL — the node is skipped (audit)."""
+    entity = await _player(
+        hass,
+        aioclient_mock,
+        _library_overrides(
+            **{
+                SEARCH_MUSIC: {
+                    "array": [
+                        {"result": {"id": "1&target=9", "title": "Bad"}},
+                        {"result": {"id": 7, "title": "Good"}},
+                    ]
+                }
+            }
+        ),
+    )
+
+    children = await async_search_library(entity.coordinator.client, "x")
+
+    assert [child.title for child in children] == ["Good"]
+
+
+async def test_an_answer_larger_than_the_cap_is_trimmed(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A device that ignores ``count`` and answers with more is cut back.
+
+    Every branch request asks the device for at most :data:`_FETCH_ALL`
+    entries; the answer is trimmed to the same cap client-side, so a device
+    (or anything interposed on it) that ignores the count cannot flood the
+    media browser with an unbounded tree (roadmap).
+    """
+    oversized = {
+        "array": [
+            {"id": index, "album": f"Album {index}"} for index in range(_FETCH_ALL + 1)
+        ],
+    }
+    player = await _player(
+        hass,
+        aioclient_mock,
+        _library_overrides(**{GET_ALBUMS: oversized}),
+    )
+
+    node = await player.async_browse_media(LIBRARY_ALBUMS)
+
+    assert len(node.children) == _FETCH_ALL

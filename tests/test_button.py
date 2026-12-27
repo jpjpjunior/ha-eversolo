@@ -157,6 +157,51 @@ async def test_power_on_still_works_when_the_entry_has_no_unique_id(
     assert calls == one_round + one_round
 
 
+async def test_power_on_stays_available_while_the_unit_is_silent(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The wake packet is for exactly the state that breaks the other buttons.
+
+    A press is not dispatched to an unavailable entity, so a Power On button
+    that went unavailable with the device's own silence could never be
+    pressed when it mattered. It exists only because ``has_power_on``
+    latched, and capabilities are never unpublished — so its availability
+    rides on that latch instead of the live tier. Reboot and power off need
+    the unit's HTTP server up, and keep the plain rule: unavailable while it
+    is silent.
+    """
+    calls: list[tuple[str, str, int]] = []
+    monkeypatch.setattr(
+        wake_on_lan.wakeonlan,
+        "send_magic_packet",
+        lambda mac, *, ip_address, port: calls.append((mac, ip_address, port)),
+    )
+    monkeypatch.setattr(wake_on_lan.asyncio, "sleep", _no_op_sleep)
+    prime_device(aioclient_mock)
+    entry = await setup_integration(hass)
+    assert _button_ids(hass, "power_on")
+
+    aioclient_mock.clear_requests()
+    prime_device(aioclient_mock, {GET_STATE: {"exc": aiohttp.ClientError("offline")}})
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    assert hass.states.get(entity_id_for(hass, "_power_on")).state != (
+        STATE_UNAVAILABLE
+    )
+    assert hass.states.get(entity_id_for(hass, "_reboot")).state == STATE_UNAVAILABLE
+    assert hass.states.get(entity_id_for(hass, "_power_off")).state == (
+        STATE_UNAVAILABLE
+    )
+
+    # And the point of all that: the press dispatches against the silence.
+    await _press(hass, entity_id_for(hass, "_power_on"))
+    one_round = [(UNIQUE_ID, "192.168.0.255", port) for port in WAKE_ON_LAN_PORTS]
+    assert calls == one_round + one_round
+
+
 async def test_reboot_is_a_restart_button(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:

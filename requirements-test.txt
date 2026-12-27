@@ -1,30 +1,40 @@
-# Test harness for the mocked-HTTP seam. Pinned to the phcc release that actually requires
-# homeassistant==2026.8.2 (its own METADATA's Requires-Dist, not just a nearby version) — giving
-# aioclient_mock, the hass fixture, and enable_custom_integrations. requirements.txt is pinned to
-# match; earlier comments here claimed both matched 2026.4.0, which was never true for this phcc
-# release and only surfaced when the dev venv actually installed exactly what was pinned.
+# Local/CI test-environment pins.
+# Core test harness tracks homeassistant==2026.8.2; individual runtime-shared
+# libraries below that sit ahead of 2026.8.2's bundle are marked explicitly as
+# deliberately ahead of deployment.
+
+# Pinned to the phcc release whose METADATA requires homeassistant==2026.8.2,
+# matching requirements.txt.
 pytest-homeassistant-custom-component==0.13.356
 
-# Matches manifest.json's requirements pin — HA installs this itself in a real
-# deployment, but the test environment needs its own copy since coordinator.py
-# imports wake_on_lan.py transitively.
+# Pinned below the 10.x line (10.0.0/10.0.1, released 2026-12-20/21): 10.x
+# moved habluetooth.util.recover_adapter, which pytest-homeassistant-custom-
+# component 0.13.356's mock_bluetooth_adapters fixture patches — on 10.x every
+# test errors at fixture setup, not on assertion (CI "Test" red on 8948d2a).
+# Revisit when bumping pytest-homeassistant-custom-component.
+habluetooth==9.0.0
+
+# Deliberately ahead of deployment (satisfies manifest.json's wakeonlan>=3.1.0
+# floor; coordinator.py imports wake_on_lan.py transitively).
 wakeonlan==4.0.0
 
-# Matches the bundled homeassistant==2026.8.2's own pin for the ssdp
-# integration (components/ssdp/manifest.json) — HA installs this itself in a
-# real deployment, but the test environment needs its own copy since
-# config_flow.py now imports homeassistant.components.ssdp directly (#27).
-async-upnp-client==0.47.1
+# Required by homeassistant.components.ssdp, which config_flow.py imports (#27).
+# Deliberately ahead of every deployment: 2026.8.2 pins 0.47.1 (which already
+# carries the CVE-2026-75515 SSRF fix) and even 2026.10.4 pins 0.48.2 (the IPv6
+# zone-ID fix #317 and malformed DIDL-Lite handling #320). 0.49.1 goes past both
+# for the library's own current fixes — 0.49.0 adds GHSA-3w9h-mmq8-jq86
+# (RecursionError DoS on malformed device descriptions) and drops Python 3.10;
+# 0.49.1 is a re-subscription logging fix (#342). Its behaviour deltas (DMR
+# transport actions wait up to 30 s; timed-out requests are no longer re-sent)
+# touch the DMR playback path this integration never exercises — ssdp discovery
+# is all it uses — and the full suite passes on exactly this pin.
+async-upnp-client==0.49.1
 
-# manifest.json only floors this (av>=16.0.1, #80) since HA Core bundles its own exact av pin
-# and eversolo must not fight it — but the test environment still needs one concrete version
-# installed. Pinned to av==17.0.1, the version homeassistant==2026.8.2 above actually bundles
-# (its package_constraints.txt), so camera.py's PyAV-facing code is tested against what a real
-# deployment installs, not an arbitrary older version that happens to satisfy the floor.
-av==17.0.1
+# manifest.json only floors this (av>=16.0.1, #80) so it never fights HA Core's
+# bundled av pin. Deliberately ahead of 2026.8.2's 17.0.1 pin; uses 18.1.1
+# (18.1.0 was yanked on PyPI for an audio double-free bug).
+av==18.1.1
 
-# Not in manifest.json — homeassistant.components.camera.img_util imports this
-# unconditionally at module level (no try/except), so it has to be installed
-# for tests to even collect test_camera.py, the same way async-upnp-client
-# above stands in for what a real deployment's own camera platform installs.
+# Matches 2026.8.2's camera requirement — homeassistant.components.camera.img_util
+# imports this unconditionally at module level, so test collection needs it.
 PyTurboJPEG==1.8.0

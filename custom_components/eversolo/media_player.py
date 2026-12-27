@@ -23,9 +23,13 @@ Two rules shape the code below:
 
 from __future__ import annotations
 
+from collections.abc import Awaitable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlparse
+
+import voluptuous as vol
 
 from homeassistant.components.media_player import (
     ATTR_MEDIA_ENQUEUE,
@@ -40,9 +44,11 @@ from homeassistant.components.media_player import (
     SearchMedia,
     SearchMediaQuery,
 )
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import entity_platform
 from homeassistant.util import dt as dt_util
 
+from .api import EversoloApiClientError
 from .const import (
     CD_SOURCE,
     DEFAULT_CD_IMAGE_URL_PATH,
@@ -58,6 +64,7 @@ from .const import (
     QUEUE_CONTENT_ALBUM,
     QUEUE_CONTENT_ARTIST,
     QUEUE_CONTENT_TRACK,
+    REMOTE_KEYS,
 )
 from .coordinator import EversoloConfigEntry, EversoloDataUpdateCoordinator
 from .data import EversoloPlayback, EversoloVolume
@@ -104,6 +111,29 @@ def _ignored(action: str) -> None:
     LOGGER.debug("Ignoring %s: the current input does not support it", action)
 
 
+def _device_art_url(url: str, host: str) -> str | None:
+    """Return ``url`` if it is an absolute URL HA may fetch on the device's say-so.
+
+    The art field is device-controlled (``albumArt``/``icon`` off the state
+    payload). Two admissions, parsed not guessed — the old
+    ``startswith("http")`` also matched ``"httpfoo"``:
+
+    * ``https://`` anywhere: external covers are real device behavior
+      (streaming services echo their CDN art, e.g. Spotify's), TLS protects
+      the content, and the fetch is a credentialess GET rendered as an image.
+    * ``http://`` only back to the configured device host — plaintext must
+      not become a pivot to other machines on the LAN (audit: SSRF).
+
+    Everything else is treated as "no art"; the fallback chain applies.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme == "https":
+        return url
+    if parsed.scheme == "http" and parsed.hostname == host:
+        return url
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class Expected:
     """What a just-accepted command should look like, pending confirmation.
@@ -120,9 +150,23 @@ class Expected:
     loop_model: int | None = None
 
 
+# Entity service for one remote-control key (#41). The key set is REMOTE_KEYS,
+# and the schema is the gate: anything outside it is a service validation error
+# before any request leaves HA. Power has no key on purpose — see REMOTE_KEYS.
+SERVICE_SEND_KEY = "send_key"
+ATTR_KEY = "key"
+
+
 async def async_setup_entry(hass, entry: EversoloConfigEntry, async_add_devices):
     """Set up the Media Player platform."""
     async_add_devices([EversoloMediaPlayer(entry.runtime_data)])
+
+    platform = entity_platform.async_get_current_platform()
+    platform.async_register_entity_service(
+        SERVICE_SEND_KEY,
+        {vol.Required(ATTR_KEY): vol.In(REMOTE_KEYS)},
+        "async_send_key",
+    )
 
 
 class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
@@ -220,8 +264,25 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         is a deliberate reversal, for a unit that can actually be woken, of
         the plain live-tier-outage-is-unavailable rule the original power
         design chose.
+
+        The third clause covers the setup-time cousin of the same problem: a
+        unit that was already off when Home Assistant started has not answered
+        the profile read, so no capability has latched and ``_can_wake`` above
+        cannot vouch for it. Calling that silence "unavailable" was the wrong
+        reading — the config flow proved a unit lives at this host, and the
+        state it goes into the moment its user walks away is off, not
+        unavailable. **Accepted cost, again**: a host that has genuinely gone
+        away (device retired, IP moved out of scope) now reads as off rather
+        than unavailable until the entry is removed; honest unavailability
+        would cost every real "it is just off" morning its correct display.
+        Wake controls stay gated on the profile read, so nothing is offered
+        to a unit we have never heard say it accepts them.
         """
-        return self.coordinator.last_update_success or self._can_wake
+        return (
+            self.coordinator.last_update_success
+            or self._can_wake
+            or not self.coordinator.device_answered
+        )
 
     @property
     def supported_features(self) -> MediaPlayerEntityFeature:
@@ -275,9 +336,11 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
 
         This is only ever reached while ``available`` — HA substitutes
         "unavailable" itself otherwise — so a live-tier outage that gets here
-        at all is exactly the boot-capable case ``available`` carves out, and
-        reads as off rather than falling through to a guess built from data
-        that stopped being current the moment the device went quiet.
+        at all is one of the two cases ``available`` carves out: a boot-capable
+        unit that has gone quiet, or a unit that has never answered since Home
+        Assistant started. Both read as off rather than falling through to a
+        guess built from data that stopped being current the moment the device
+        went quiet.
         """
         if not self.coordinator.last_update_success:
             return MediaPlayerState.OFF
@@ -362,9 +425,15 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         if playback.play_type == PLAY_TYPE_BLUETOOTH:
             return self.coordinator.bluetooth_cover_url
         if playback.art_url:
-            if playback.art_url.startswith("http"):
-                return playback.art_url
-            return client.create_image_url_by_path(playback.art_url)
+            art_url = _device_art_url(playback.art_url, client.host)
+            if art_url is not None:
+                return art_url
+            if playback.art_url.startswith("/"):
+                return client.create_image_url_by_path(playback.art_url)
+            # A device-specified absolute URL that is not this device's own is
+            # not fetched: HA would load it through its image proxy with HA's
+            # own network position (audit: SSRF). Treated as "no art" — the
+            # fallback chain below still applies.
         if (
             playback.is_local_source
             and playback.is_cd
@@ -555,7 +624,9 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         if not self._playback.can_change_play_status:
             _ignored("play/pause")
             return
-        await self.coordinator.client.async_toggle_play_pause()
+        await self._async_device_command(
+            "toggle play/pause", self.coordinator.client.async_toggle_play_pause()
+        )
         self._expect(state=expected)
 
     async def async_media_next_track(self) -> None:
@@ -563,7 +634,9 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         if not self._playback.can_next:
             _ignored("skip to the next track")
             return
-        await self.coordinator.client.async_next_title()
+        await self._async_device_command(
+            "skip to the next track", self.coordinator.client.async_next_title()
+        )
         # Whatever plays next, it plays from the top.
         self._expect(position=0)
 
@@ -572,8 +645,33 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         if not self._playback.can_previous:
             _ignored("skip to the previous track")
             return
-        await self.coordinator.client.async_previous_title()
+        await self._async_device_command(
+            "skip to the previous track", self.coordinator.client.async_previous_title()
+        )
         self._expect(position=0)
+
+    # ------------------------------------------------------------------
+    # Device commands. Every action that reaches the device goes through one
+    # wrapper, so a comms fault reads the same way no matter which button
+    # produced it.
+    # ------------------------------------------------------------------
+
+    async def _async_device_command(
+        self, description: str, command: Awaitable[None]
+    ) -> None:
+        """Send one device command and wrap comms faults legibly.
+
+        The typed comms errors embed the full URL (host, port, query) —
+        useful in the debug log, not in the UI, where it would leak the
+        device address into every surface that renders the error. The same
+        treatment as ``send_key`` (#43 audit), applied to the whole command
+        surface so no action leaks the URL or shows a raw traceback.
+        """
+        try:
+            await command
+        except EversoloApiClientError as exception:
+            LOGGER.debug("%s failed", description, exc_info=True)
+            raise HomeAssistantError(f"Could not {description}") from exception
 
     async def async_media_seek(self, position: float) -> None:
         """Seek the media to a specific location."""
@@ -581,7 +679,10 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
             _ignored("seek")
             return
         milliseconds = round(position * 1000)
-        await self.coordinator.client.async_seek_time(milliseconds)
+        await self._async_device_command(
+            f"seek to {milliseconds} ms",
+            self.coordinator.client.async_seek_time(milliseconds),
+        )
         self._expect(position=milliseconds)
 
     # ------------------------------------------------------------------
@@ -591,13 +692,19 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
     async def async_set_volume_level(self, volume: float) -> None:
         """Set volume level, range 0..1."""
         scale = self._volume
-        if scale.maximum is None:
+        # A maximum below the minimum is the read-side guard's "unknown range"
+        # (EversoloVolume.level returns None for a non-positive span) — never
+        # write a value computed from it (roadmap).
+        if scale.maximum is None or scale.maximum - scale.minimum <= 0:
             LOGGER.debug("Ignoring volume: the device has not reported its range")
             return
 
         span = scale.maximum - scale.minimum
-        await self.coordinator.client.async_set_volume(
-            round(scale.minimum + volume * span)
+        await self._async_device_command(
+            "set the volume",
+            self.coordinator.client.async_set_volume(
+                round(scale.minimum + volume * span)
+            ),
         )
         self._expect(volume_level=volume)
 
@@ -605,18 +712,39 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         """Volume up the Media Player."""
         # The device owns the step size, so there is nothing to guess here; the
         # next poll brings back where it landed.
-        await self.coordinator.client.async_volume_up()
+        await self._async_device_command(
+            "step the volume up", self.coordinator.client.async_volume_up()
+        )
 
     async def async_volume_down(self) -> None:
         """Volume down Media Player."""
-        await self.coordinator.client.async_volume_down()
+        await self._async_device_command(
+            "step the volume down", self.coordinator.client.async_volume_down()
+        )
+
+    async def async_send_key(self, key: str) -> None:
+        """Send one remote-control key to the device (``send_key``, #41).
+
+        Navigation and panel keys reach the front-panel UI whatever input is
+        active; transport keys matter where the unit's own remote makes them
+        matter. Nothing is guessed optimistically here — unlike volume, a key's
+        effect is not modelled well enough to expect — and the next poll reports
+        whatever the device decided. An unknown key is silently ignored by the
+        device itself (HTTP 200 either way), so the worst case is always a no-op;
+        the offered set is REMOTE_KEYS, enforced by the service schema.
+        """
+        await self._async_device_command(
+            f"send key {key} to Eversolo", self.coordinator.client.async_send_key(key)
+        )
 
     async def async_mute_volume(self, mute: bool) -> None:
         """Send mute command."""
-        if mute:
-            await self.coordinator.client.async_mute()
-        else:
-            await self.coordinator.client.async_unmute()
+        await self._async_device_command(
+            "mute the Eversolo" if mute else "unmute the Eversolo",
+            self.coordinator.client.async_mute()
+            if mute
+            else self.coordinator.client.async_unmute(),
+        )
         self._expect(is_volume_muted=mute)
 
     # ------------------------------------------------------------------
@@ -635,7 +763,9 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
 
     async def async_turn_off(self) -> None:
         """Power the device off — the same command the Power Off button sends."""
-        await self.coordinator.client.async_trigger_power_off()
+        await self._async_device_command(
+            "power the Eversolo off", self.coordinator.client.async_trigger_power_off()
+        )
         self._expect(state=MediaPlayerState.OFF)
 
     # ------------------------------------------------------------------
